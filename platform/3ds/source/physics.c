@@ -1,4 +1,5 @@
 #include "physics.h"
+#include "quickjs_points.h"
 
 #include <float.h>
 #include <math.h>
@@ -83,11 +84,14 @@ static double read_number(JSContext *ctx, JSValueConst object, JSAtom atom)
 
 static Point read_point(JSContext *ctx, JSValueConst object)
 {
+    Point point;
+    if (ngon_quickjs_read_point(object, x_atom, y_atom, &point.x, &point.y)) return point;
     return (Point){read_number(ctx, object, x_atom), read_number(ctx, object, y_atom)};
 }
 
 static void write_point(JSContext *ctx, JSValueConst object, Point point)
 {
+    if (ngon_quickjs_write_point(object, x_atom, y_atom, point.x, point.y)) return;
     JS_SetProperty(ctx, object, x_atom, JS_NewFloat64(ctx, point.x));
     JS_SetProperty(ctx, object, y_atom, JS_NewFloat64(ctx, point.y));
 }

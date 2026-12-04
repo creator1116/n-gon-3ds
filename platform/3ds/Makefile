@@ -43,7 +43,10 @@ $(FONT)/Abel-Regular.ttf $(FONT)/OFL.txt:
 $(HOST_OBJECTS): $(BUILD)/%.o: source/%.c | deps
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Wall -Wextra -c $< -o $@
 
-$(addprefix $(BUILD)/,$(addsuffix .o,$(QJS_SRC))): $(BUILD)/%.o: | deps
+$(BUILD)/quickjs.o: source/quickjs_points.c | deps
+	$(CC) $(CPPFLAGS) $(CFLAGS) -DNDEBUG -D__STDC_NO_ATOMICS__=1 -c $< -o $@
+
+$(addprefix $(BUILD)/,$(addsuffix .o,$(filter-out quickjs,$(QJS_SRC)))): $(BUILD)/%.o: | deps
 	$(CC) $(CPPFLAGS) $(CFLAGS) -DNDEBUG -D__STDC_NO_ATOMICS__=1 -c $(QUICKJS)/$*.c -o $@
 
 # devkitARM's newlib defines uint32_t as unsigned long. Match the
