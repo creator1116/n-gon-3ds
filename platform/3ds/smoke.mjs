@@ -53,6 +53,37 @@ evaluate("bootGame(html)");
 assert.equal(evaluate("localSettings.isAllowed"), true);
 evaluate("document.getElementById('seed').value = '1942'");
 assert.equal(evaluate(`(() => {
+    const originalMobs = mob;
+    const originalRay = Matter.Query.rayAny;
+    const drone = { position: { x: 0, y: 0 }, mass: 2 };
+    const enemies = [
+        { position: { x: 3, y: 4 } },
+        { position: { x: 1, y: 1 } },
+        { position: { x: -3, y: -4 } },
+        { position: { x: 3, y: 3 } },
+    ];
+    const rays = [];
+    try {
+        mob = enemies;
+        Matter.Query.rayAny = (obstacles, start, end) => {
+            const target = enemies.findIndex(enemy => enemy.position === end);
+            rays.push(target);
+            return target === 1;
+        };
+        b.droneLockOnMob(drone);
+        if (drone.lockedOn !== enemies[3] || rays.join(',') !== '0,0,1,3,3') return false;
+        for (const target of [drone.position, drone.lockedOn.position, { x: -3.4, y: 12 }]) {
+            const expected = Vector.mult(Vector.normalise(Vector.sub(drone.position, target)), -drone.mass * 0.0015);
+            b.steerDrone(drone, target, 0.0015);
+            if (!Object.is(drone.force.x, expected.x) || !Object.is(drone.force.y, expected.y)) return false;
+        }
+        return true;
+    } finally {
+        mob = originalMobs;
+        Matter.Query.rayAny = originalRay;
+    }
+})()`), true);
+assert.equal(evaluate(`(() => {
     const previous = simulation.drawList;
     const rendering = ctx.rendering;
     const dilated = m.isTimeDilated;

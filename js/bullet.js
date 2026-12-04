@@ -5567,18 +5567,34 @@ const b = {
     droneLockOnMob(drone) { //lock on to the closest mob the drone can see, or null
         drone.lockedOn = null;
         let closeDist = Infinity;
+        let closeDistSquared = Infinity;
+        const position = drone.position;
         for (let i = 0, len = mob.length; i < len; ++i) {
-            if (mob[i].isBadTarget || mob[i].isInvulnerable) continue;
-            const DIST = Vector.magnitude(Vector.sub(drone.position, mob[i].position))
+            const enemy = mob[i];
+            if (enemy.isBadTarget || enemy.isInvulnerable) continue;
+            const dx = position.x - enemy.position.x;
+            const dy = position.y - enemy.position.y;
+            const distSquared = dx * dx + dy * dy;
+            if (distSquared >= closeDistSquared) continue;
+            const distance = Math.sqrt(distSquared);
             if (
-                DIST < closeDist &&
-                !Matter.Query.rayAny(map, drone.position, mob[i].position) &&
-                !Matter.Query.rayAny(body, drone.position, mob[i].position)
+                distance < closeDist &&
+                !Matter.Query.rayAny(map, position, enemy.position) &&
+                !Matter.Query.rayAny(body, position, enemy.position)
             ) {
-                closeDist = DIST;
-                drone.lockedOn = mob[i]
+                closeDist = distance;
+                closeDistSquared = distSquared;
+                drone.lockedOn = enemy;
             }
         }
+    },
+    steerDrone(drone, target, thrust) {
+        const dx = drone.position.x - target.x;
+        const dy = drone.position.y - target.y;
+        const magnitude = Math.sqrt(dx * dx + dy * dy);
+        const force = -drone.mass * thrust;
+        drone.force = { x: (magnitude === 0 ? 0 : dx / magnitude) * force,
+            y: (magnitude === 0 ? 0 : dy / magnitude) * force };
     },
     droneSkipsPowerUp(who) { //drones leave power ups you don't need
         return !powerUps.canCollect(who) || (m.health > 0.94 * m.maxHealth && !tech.isOverHeal && !tech.isDroneGrab && who.name === "heal") ||
@@ -5590,16 +5606,20 @@ const b = {
         let closeDist = Infinity;
         const isMobTarget = !!drone.lockedOn
         for (let i = 0, len = powerUp.length; i < len; ++i) {
-            if (b.droneSkipsPowerUp(powerUp[i])) continue
-            if (Vector.magnitudeSquared(Vector.sub(drone.position, powerUp[i].position)) < 20000 && powerUp[i].cycle > 30 && !simulation.paused) {
+            const pickup = powerUp[i];
+            if (b.droneSkipsPowerUp(pickup)) continue
+            const dx = drone.position.x - pickup.position.x;
+            const dy = drone.position.y - pickup.position.y;
+            const distSquared = dx * dx + dy * dy;
+            if (distSquared < 20000 && pickup.cycle > 30 && !simulation.paused) {
                 drone.eatPowerUp(i)
                 return
             }
-            if (!isMobTarget && !Matter.Query.rayAny(map, drone.position, powerUp[i].position) && !(isBlockedByBlocks && Matter.Query.rayAny(body, drone.position, powerUp[i].position))) {
-                const DIST = Vector.magnitude(Vector.sub(drone.position, powerUp[i].position));
-                if (DIST < closeDist) {
-                    closeDist = DIST;
-                    drone.lockedOn = powerUp[i]
+            if (!isMobTarget && !Matter.Query.rayAny(map, drone.position, pickup.position) && !(isBlockedByBlocks && Matter.Query.rayAny(body, drone.position, pickup.position))) {
+                const distance = Math.sqrt(distSquared);
+                if (distance < closeDist) {
+                    closeDist = distance;
+                    drone.lockedOn = pickup;
                 }
             }
         }
@@ -5750,7 +5770,7 @@ const b = {
                 const scale = 0.995;
                 Matter.Body.scale(this, scale, scale);
                 if (this.bodyTarget) {
-                    this.force = Vector.mult(Vector.normalise(Vector.sub(this.position, this.bodyTarget.position)), -this.mass * THRUST)
+                    b.steerDrone(this, this.bodyTarget.position, THRUST)
                 } else {
                     this.force.y += this.mass * 0.0012;
                 }
@@ -5824,11 +5844,7 @@ const b = {
                     }
                     b.droneSeekPowerUps(this)
                 }
-                if (this.lockedOn) { //accelerate towards mobs
-                    this.force = Vector.mult(Vector.normalise(Vector.sub(this.position, this.lockedOn.position)), -this.mass * THRUST)
-                } else { //accelerate towards mouse
-                    this.force = Vector.mult(Vector.normalise(Vector.sub(this.position, simulation.mouseInGame)), -this.mass * THRUST)
-                }
+                b.steerDrone(this, this.lockedOn ? this.lockedOn.position : simulation.mouseInGame, THRUST)
                 // speed cap instead of friction to give more agility
                 if (this.speed > 6) {
                     Matter.Body.setVelocity(this, { x: this.velocity.x * 0.97, y: this.velocity.y * 0.97 });
@@ -5937,11 +5953,7 @@ const b = {
                         b.droneLockOnMob(this)
                         b.droneSeekPowerUps(this, true)
                     }
-                    if (this.lockedOn) { //accelerate towards mobs
-                        this.force = Vector.mult(Vector.normalise(Vector.sub(this.position, this.lockedOn.position)), -this.mass * THRUST)
-                    } else { //accelerate towards mouse
-                        this.force = Vector.mult(Vector.normalise(Vector.sub(this.position, simulation.mouseInGame)), -this.mass * THRUST)
-                    }
+                    b.steerDrone(this, this.lockedOn ? this.lockedOn.position : simulation.mouseInGame, THRUST)
                     // speed cap instead of friction to give more agility
                     if (this.speed > this.speedCap) {
                         Matter.Body.setVelocity(this, {
