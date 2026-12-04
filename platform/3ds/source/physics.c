@@ -615,6 +615,116 @@ static JSValue any_in_bounds(JSContext *ctx, JSValueConst self, int argc, JSValu
     return JS_FALSE;
 }
 
+typedef struct {
+    Point corners[4], axes[2], min, max;
+    double tolerance;
+} MatterRay;
+
+static bool make_matter_ray(MatterRay *ray, Point start, Point end, double width)
+{
+    const Point difference = {end.x - start.x, end.y - start.y};
+    const double length = sqrt(dot(difference, difference));
+    // Fall back for dimensions whose Matter rectangle vertices may be
+    // degenerate or parsed differently by its SVG-path parser.
+    if (!(length >= 1e-6 && length <= 1e8 && width >= 1e-100 && width <= 1e8) ||
+        fmax(fmax(fabs(start.x), fabs(start.y)), fmax(fabs(end.x), fabs(end.y))) > 1e8) return false;
+    const double angle = atan2(difference.y, difference.x);
+    const double sine = sin(angle), cosine = cos(angle);
+    const Point center = {(start.x + end.x) * 0.5, (start.y + end.y) * 0.5};
+    const Point local[4] = {{0, 0}, {length, 0}, {length, width}, {0, width}};
+    const double area = length * width;
+    const Point centroid = {((length + length) * area + length * area) / (6 * area),
+        (width * area + (width + width) * area) / (6 * area)};
+    ray->min = (Point){INFINITY, INFINITY};
+    ray->max = (Point){-INFINITY, -INFINITY};
+    for (unsigned i = 0; i < 4; ++i) {
+        // Body.setVertices translates to the body position prior to rotation.
+        Point p = {(local[i].x - centroid.x) + center.x, (local[i].y - centroid.y) + center.y};
+        if (angle != 0) {
+            p = rotate((Point){p.x - center.x, p.y - center.y}, cosine, sine);
+            p.x += center.x;
+            p.y += center.y;
+        }
+        ray->corners[i] = p;
+        ray->min.x = fmin(ray->min.x, p.x);
+        ray->min.y = fmin(ray->min.y, p.y);
+        ray->max.x = fmax(ray->max.x, p.x);
+        ray->max.y = fmax(ray->max.y, p.y);
+    }
+    ray->axes[0] = rotate((Point){0, 1}, cosine, sine);
+    ray->axes[1] = rotate((Point){-1, 0}, cosine, sine);
+    ray->tolerance = (fmax(fabs(center.x), fabs(center.y)) + length + width + 1) * 1e-12;
+    return true;
+}
+
+static int ray_overlap(const MatterRay *ray, Polygon polygon, Point axis)
+{
+    double polygon_min, polygon_max, ray_min, ray_max;
+    project(polygon.points, polygon.length, axis, &polygon_min, &polygon_max);
+    project(ray->corners, 4, axis, &ray_min, &ray_max);
+    if (!isfinite(polygon_min + polygon_max + ray_min + ray_max)) return -1;
+    const double overlap = fmin(polygon_max - ray_min, ray_max - polygon_min);
+    const double tolerance = ray->tolerance +
+        (fabs(polygon_min) + fabs(polygon_max)) * 1e-12;
+    if (overlap < -tolerance) return 0;
+    return overlap > tolerance ? 1 : -1;
+}
+
+static int ray_hits_part(JSContext *ctx, const MatterRay *ray, JSValueConst part)
+{
+    JSValue vertices = JS_GetProperty(ctx, part, solver_atoms[VERTICES]);
+    JSValue axes_value = JS_GetProperty(ctx, part, solver_atoms[AXES]);
+    Point vertex_storage[MAX_NATIVE_VERTICES], axis_storage[MAX_NATIVE_VERTICES];
+    Polygon polygon = read_polygon(ctx, vertices, vertex_storage);
+    Polygon axes = read_polygon(ctx, axes_value, axis_storage);
+    JS_FreeValue(ctx, vertices);
+    JS_FreeValue(ctx, axes_value);
+    if (!polygon.points || !polygon.length || !axes.points || !axes.length) return -1;
+    int result = 1;
+    for (uint32_t i = 0; i < axes.length + 2; ++i) {
+        Point axis = i < axes.length ? axes.points[i] : ray->axes[i - axes.length];
+        const int overlap = ray_overlap(ray, polygon, axis);
+        if (!overlap) return 0;
+        if (overlap < 0) result = -1;
+    }
+    return result;
+}
+
+static JSValue ray_any(JSContext *ctx, JSValueConst self, int argc, JSValueConst *args)
+{
+    (void)self;
+    if (argc < 4) return JS_UNDEFINED;
+    MatterRay ray;
+    if (!make_matter_ray(&ray, read_point(ctx, args[1]), read_point(ctx, args[2]), number(ctx, args[3]))) return JS_UNDEFINED;
+    const Point low = {ray.min.x - ray.tolerance, ray.min.y - ray.tolerance};
+    const Point high = {ray.max.x + ray.tolerance, ray.max.y + ray.tolerance};
+    const uint32_t count = count_values(ctx, args[0]);
+    bool uncertain = false;
+    for (uint32_t i = 0; i < count; ++i) {
+        JSValue body = JS_GetPropertyUint32(ctx, args[0], i);
+        if (body_overlaps(ctx, body, low, high)) {
+            JSValue parts = JS_GetProperty(ctx, body, solver_atoms[PARTS]);
+            const uint32_t size = count_values(ctx, parts);
+            for (uint32_t j = size == 1 ? 0 : 1; j < size; ++j) {
+                JSValue part = JS_GetPropertyUint32(ctx, parts, j);
+                int hit = size == 1 || body_overlaps(ctx, part, low, high) ? ray_hits_part(ctx, &ray, part) : 0;
+                if (hit == 1 && (!body_overlaps(ctx, body, ray.min, ray.max) ||
+                    (size > 1 && !body_overlaps(ctx, part, ray.min, ray.max)))) hit = -1;
+                JS_FreeValue(ctx, part);
+                if (hit == 1) {
+                    JS_FreeValue(ctx, parts);
+                    JS_FreeValue(ctx, body);
+                    return JS_TRUE;
+                }
+                if (hit < 0) uncertain = true;
+            }
+            JS_FreeValue(ctx, parts);
+        }
+        JS_FreeValue(ctx, body);
+    }
+    return uncertain ? JS_UNDEFINED : JS_FALSE;
+}
+
 static JSValue query_region(JSContext *ctx, JSValueConst self, int argc, JSValueConst *args)
 {
     (void)self;
@@ -689,6 +799,33 @@ static bool solver_pair(JSContext *ctx, SolverPair *pair, SolverBody *bodies, ui
     return true;
 }
 
+static void apply_velocity_impulse(SolverPair *pair, const SolverContact *contact, Point impulse)
+{
+    SolverBody *a = pair->a, *b = pair->b;
+    if (!a->fixed) {
+        a->previous.x += impulse.x * a->inverse_mass;
+        a->previous.y += impulse.y * a->inverse_mass;
+        a->previous_angle += (contact->offset_a.x * impulse.y - contact->offset_a.y * impulse.x) * a->inverse_inertia;
+    }
+    if (!b->fixed) {
+        b->previous.x -= impulse.x * b->inverse_mass;
+        b->previous.y -= impulse.y * b->inverse_mass;
+        b->previous_angle -= (contact->offset_b.x * impulse.y - contact->offset_b.y * impulse.x) * b->inverse_inertia;
+    }
+}
+
+static void warm_velocity(SolverPair *pair)
+{
+    for (uint32_t i = 0; i < pair->contact_count; ++i) {
+        const SolverContact *contact = &pair->contacts[i];
+        const double normal = contact->normal_impulse, tangent = contact->tangent_impulse;
+        if (normal == 0 && tangent == 0) continue;
+        const Point impulse = {pair->normal.x * normal + pair->tangent.x * tangent,
+            pair->normal.y * normal + pair->tangent.y * tangent};
+        apply_velocity_impulse(pair, contact, impulse);
+    }
+}
+
 static void solve_pair(SolverPair *pair, double scale, double resting_normal, double resting_tangent)
 {
     SolverBody *a = pair->a, *b = pair->b;
@@ -734,16 +871,7 @@ static void solve_pair(SolverPair *pair, double scale, double resting_normal, do
         }
         Point impulse = {pair->normal.x * normal + pair->tangent.x * tangent,
             pair->normal.y * normal + pair->tangent.y * tangent};
-        if (!a->fixed) {
-            a->previous.x += impulse.x * a->inverse_mass;
-            a->previous.y += impulse.y * a->inverse_mass;
-            a->previous_angle += (arm_a.x * impulse.y - arm_a.y * impulse.x) * a->inverse_inertia;
-        }
-        if (!b->fixed) {
-            b->previous.x -= impulse.x * b->inverse_mass;
-            b->previous.y -= impulse.y * b->inverse_mass;
-            b->previous_angle -= (arm_b.x * impulse.y - arm_b.y * impulse.x) * b->inverse_inertia;
-        }
+        apply_velocity_impulse(pair, contact, impulse);
     }
 }
 
@@ -774,6 +902,9 @@ static JSValue solve_velocity(JSContext *ctx, JSValueConst self, int argc, JSVal
         JS_FreeValue(ctx, pair);
     }
     if (supported) {
+        if (argc > 6 && JS_ToBool(ctx, args[6])) {
+            for (uint32_t i = 0; i < pair_count; ++i) warm_velocity(&pairs[i]);
+        }
         for (unsigned round = 0; round < rounds; ++round) {
             for (uint32_t i = 0; i < pair_count; ++i) solve_pair(&pairs[i], scale, resting_normal, resting_tangent);
         }
@@ -1103,11 +1234,12 @@ void physics_install(JSContext *ctx, JSValueConst global)
     JS_SetPropertyStr(ctx, global, "__containsMatterPoint", JS_NewCFunction(ctx, contains_point, "__containsMatterPoint", 2));
     JS_SetPropertyStr(ctx, global, "__findMatterSupports", JS_NewCFunction(ctx, find_supports, "__findMatterSupports", 5));
     JS_SetPropertyStr(ctx, global, "__cacheMatterPolygons", JS_NewCFunction(ctx, cache_polygons, "__cacheMatterPolygons", 1));
-    JS_SetPropertyStr(ctx, global, "__solveMatterVelocity", JS_NewCFunction(ctx, solve_velocity, "__solveMatterVelocity", 6));
+    JS_SetPropertyStr(ctx, global, "__solveMatterVelocity", JS_NewCFunction(ctx, solve_velocity, "__solveMatterVelocity", 7));
     JS_SetPropertyStr(ctx, global, "__solveMatterPosition", JS_NewCFunction(ctx, solve_position, "__solveMatterPosition", 4));
     JS_SetPropertyStr(ctx, global, "__finishMatterPositions", JS_NewCFunction(ctx, finish_positions, "__finishMatterPositions", 2));
     JS_SetPropertyStr(ctx, global, "__detectMatterPairs", JS_NewCFunction(ctx, broadphase, "__detectMatterPairs", 2));
     JS_SetPropertyStr(ctx, global, "__anyMatterBounds", JS_NewCFunction(ctx, any_in_bounds, "__anyMatterBounds", 5));
+    JS_SetPropertyStr(ctx, global, "__anyMatterRay", JS_NewCFunction(ctx, ray_any, "__anyMatterRay", 4));
     JS_SetPropertyStr(ctx, global, "__queryMatterRegion", JS_NewCFunction(ctx, query_region, "__queryMatterRegion", 3));
 }
 

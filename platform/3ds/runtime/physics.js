@@ -79,6 +79,9 @@ function installNativeQueries() {
     const { Query, Common } = Matter;
     const ray = Query.ray;
     const rayAny = Query.rayAny;
+    const rectangle = Matter.Bodies.rectangle;
+    const collides = Matter.Collision.collides;
+    const overlapAxes = Matter.Collision._overlapAxes;
     Query.region = __queryMatterRegion;
 
     function couldHit(bodies, start, end, width) {
@@ -105,9 +108,15 @@ function installNativeQueries() {
     };
     if (rayAny) {
         Query.rayAny = function(bodies, start, end, width) {
-            if (couldHit(bodies, start, end, width)) return rayAny(bodies, start, end, width);
-            consumeRayBody();
-            return false;
+            if (Matter.Bodies.rectangle === rectangle && Matter.Collision.collides === collides &&
+                Matter.Collision._overlapAxes === overlapAxes) {
+                const hit = __anyMatterRay(bodies, start, end, width || 1e-100);
+                if (hit !== undefined) {
+                    consumeRayBody();
+                    return hit;
+                }
+            }
+            return rayAny(bodies, start, end, width);
         };
     }
 }
@@ -140,7 +149,24 @@ function installNativeSolvers() {
     }
     batch("solvePosition", "positionIterations", "position", (pairs, timeScale, iterations) =>
         __solveMatterPosition(pairs, timeScale, iterations, Resolver._positionDampen));
-    batch("solveVelocity", "velocityIterations", "velocity", (pairs, timeScale, iterations) =>
-        __solveMatterVelocity(pairs, timeScale, iterations, Resolver._restingThresh,
-            Resolver._restingThreshTangent, Resolver._frictionNormalMultiplier));
+    const originalWarmVelocity = Resolver.preSolveVelocity;
+    batch("solveVelocity", "velocityIterations", "velocity", (pairs, timeScale, iterations) => {
+        const warmedInBatch = active.warmVelocity === true;
+        active.warmVelocity = false;
+        const usedNative = __solveMatterVelocity(pairs, timeScale, iterations, Resolver._restingThresh,
+            Resolver._restingThreshTangent, Resolver._frictionNormalMultiplier, warmedInBatch);
+        if (warmedInBatch && !usedNative) originalWarmVelocity(pairs);
+        return usedNative;
+    });
+    const batchedVelocity = Resolver.solveVelocity;
+    Resolver.preSolveVelocity = pairs => {
+        const iterations = active?.engine.velocityIterations;
+        if (Resolver.solveVelocity === batchedVelocity && pairs === active?.engine.pairs.list &&
+            Number.isInteger(iterations) && iterations > 0) {
+            // The native solver already reads these contacts and body positions.
+            active.warmVelocity = true;
+        } else {
+            originalWarmVelocity(pairs);
+        }
+    };
 }

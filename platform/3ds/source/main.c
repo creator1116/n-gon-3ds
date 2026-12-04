@@ -288,7 +288,9 @@ int main(void)
     bool show_console = true;
     bool presented = false;
     u64 last_present = 0;
-    const u64 minimum_present_ticks = SYSCLOCK_ARM11 / 59;
+    // The simulation already limits normal rendering to one draw per two
+    // ticks. Leave margin for consecutive VBlanks when recovering a draw.
+    const u64 minimum_present_ticks = SYSCLOCK_ARM11 / 63;
     while (aptMainLoop()) {
         hidScanInput();
         u32 held = hidKeysHeld();

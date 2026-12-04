@@ -21,6 +21,9 @@ let timingStart;
 let timingSteps = 0;
 let timingFrames = 0;
 let timingLabel = "60 TPS / 30 FPS target";
+let fastRaster = false;
+let averageFrameWork = 0;
+let rasterChangeSince;
 
 function bootGame(html) {
     loadDocument(html);
@@ -176,13 +179,40 @@ function runSimulation(now) {
     if (!due) return;
     ticksSinceDraw += due;
     const draw = ticksSinceDraw >= renderEvery;
-    if (draw) ticksSinceDraw %= renderEvery;
+    // Recover one missed draw after a catch-up loop without accumulating
+    // enough work to display a burst of old frames after a long stall.
+    if (draw) ticksSinceDraw = Math.min(renderEvery, ticksSinceDraw - renderEvery);
     for (let i = 1; i <= due; ++i) {
         stepTime += simulationStep;
         ctx.rendering = draw && i === due;
         advanceFrame(stepTime, cycle);
     }
     ctx.rendering = true;
+}
+
+function updateRasterBudget(started, running) {
+    if (!running) {
+        averageFrameWork = 0;
+        rasterChangeSince = undefined;
+        if (fastRaster) {
+            fastRaster = false;
+            __drawing(14, false);
+        }
+        return;
+    }
+    const work = __clock() - started;
+    averageFrameWork += (Math.min(work, 50) - averageFrameWork) / 8;
+    const shouldChange = fastRaster ? averageFrameWork < 11.5 : averageFrameWork > 14.5;
+    if (!shouldChange) {
+        rasterChangeSince = undefined;
+        return;
+    }
+    rasterChangeSince ??= started;
+    if (started - rasterChangeSince >= (fastRaster ? 1800 : 150)) {
+        fastRaster = !fastRaster;
+        rasterChangeSince = undefined;
+        __drawing(14, fastRaster);
+    }
 }
 
 function gameFrame(held, pressed, moveX, moveY, stickX, stickY, touchY = -1, presented = false) {
@@ -227,4 +257,5 @@ function gameFrame(held, pressed, moveX, moveY, stickX, stickY, touchY = -1, pre
         flushSave();
         nextSave = performance.now() + 2000;
     }
+    updateRasterBudget(started, mode === "run");
 }

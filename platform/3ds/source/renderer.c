@@ -16,16 +16,35 @@ static unsigned save_depth;
 static JSClassID path_class;
 static JSClassID paint_class;
 
-enum { RASTER_WIDTH = GAME_WIDTH * 4 / 5, RASTER_HEIGHT = GAME_HEIGHT * 4 / 5 };
-static const float raster_scale = 4.0f / 5.0f;
+enum { NORMAL_RASTER = 0, FAST_RASTER, RASTER_COUNT };
+static const int raster_numerators[RASTER_COUNT] = {4, 3};
+static plutovg_surface_t *raster_surfaces[RASTER_COUNT];
+static plutovg_canvas_t *raster_canvases[RASTER_COUNT];
+static unsigned active_raster, requested_raster;
+static int raster_height;
+static float raster_scale;
+
+static void select_raster(unsigned index)
+{
+    active_raster = index;
+    surface = raster_surfaces[index];
+    canvas = raster_canvases[index];
+    raster_height = GAME_HEIGHT * raster_numerators[index] / 5;
+    raster_scale = raster_numerators[index] / 5.0f;
+}
 
 bool renderer_init(const char *font_path)
 {
-    // The top display is rasterized at 80% scale to leave time for physics.
-    // Both LCDs store columns from bottom to top, so each surface is rotated.
-    surface = plutovg_surface_create(RASTER_HEIGHT, RASTER_WIDTH);
-    if (!surface) return false;
-    canvas = plutovg_canvas_create(surface);
+    // Both LCDs store columns from bottom to top, so the surfaces are rotated.
+    for (unsigned i = 0; i < RASTER_COUNT; ++i) {
+        const int scale = raster_numerators[i];
+        raster_surfaces[i] = plutovg_surface_create(GAME_HEIGHT * scale / 5, GAME_WIDTH * scale / 5);
+        if (!raster_surfaces[i]) return false;
+        raster_canvases[i] = plutovg_canvas_create(raster_surfaces[i]);
+        if (!raster_canvases[i]) return false;
+    }
+    requested_raster = NORMAL_RASTER;
+    select_raster(NORMAL_RASTER);
     font = plutovg_font_face_load_from_file(font_path, 0);
     hud_surface = plutovg_surface_create(GAME_HEIGHT, HUD_WIDTH);
     if (hud_surface) hud_canvas = plutovg_canvas_create(hud_surface);
@@ -40,8 +59,10 @@ bool renderer_init(const char *font_path)
 void renderer_destroy(void)
 {
     if (font) plutovg_font_face_destroy(font);
-    if (canvas) plutovg_canvas_destroy(canvas);
-    if (surface) plutovg_surface_destroy(surface);
+    for (unsigned i = 0; i < RASTER_COUNT; ++i) {
+        if (raster_canvases[i]) plutovg_canvas_destroy(raster_canvases[i]);
+        if (raster_surfaces[i]) plutovg_surface_destroy(raster_surfaces[i]);
+    }
     if (hud_canvas) plutovg_canvas_destroy(hud_canvas);
     if (hud_surface) plutovg_surface_destroy(hud_surface);
 }
@@ -61,23 +82,34 @@ bool renderer_copy_to_screen(uint16_t *framebuffer)
 {
     if (!top_dirty) return false;
     const uint32_t *pixels = (const uint32_t *)plutovg_surface_get_data(surface);
+    const bool fast = active_raster == FAST_RASTER;
+    const int numerator = raster_numerators[active_raster];
     int previous = -1;
     for (int column = 0; column < GAME_WIDTH; ++column) {
-        // Center-sampled nearest scaling for the exact 4:5 ratio. Convert
-        // each source pixel once and copy repeated columns in one operation.
-        const int source = (4 * column + 2) / 5;
+        // Convert each source pixel once and copy repeated columns together.
+        const int source = (numerator * column + numerator / 2) / 5;
         if (source == previous) {
             memcpy(framebuffer, framebuffer - GAME_HEIGHT, GAME_HEIGHT * sizeof(*framebuffer));
         } else {
-            const uint32_t *input = pixels + source * RASTER_HEIGHT;
+            const uint32_t *input = pixels + source * raster_height;
             uint16_t *output = framebuffer;
-            for (int row = 0; row < RASTER_HEIGHT; row += 4) {
-                output[0] = rgb565(input[0]);
-                output[1] = rgb565(input[1]);
-                output[2] = output[3] = rgb565(input[2]);
-                output[4] = rgb565(input[3]);
-                input += 4;
-                output += 5;
+            if (fast) {
+                for (int row = 0; row < raster_height; row += 3) {
+                    output[0] = output[1] = rgb565(input[0]);
+                    output[2] = rgb565(input[1]);
+                    output[3] = output[4] = rgb565(input[2]);
+                    input += 3;
+                    output += 5;
+                }
+            } else {
+                for (int row = 0; row < raster_height; row += 4) {
+                    output[0] = rgb565(input[0]);
+                    output[1] = rgb565(input[1]);
+                    output[2] = output[3] = rgb565(input[2]);
+                    output[4] = rgb565(input[3]);
+                    input += 4;
+                    output += 5;
+                }
             }
         }
         previous = source;
@@ -240,7 +272,7 @@ static bool set_matrix(JSContext *ctx, JSValueConst array)
     plutovg_matrix_t matrix;
     plutovg_matrix_init(&matrix, -values[1] * raster_scale, values[0] * raster_scale,
         -values[3] * raster_scale, values[2] * raster_scale,
-        RASTER_HEIGHT - values[5] * raster_scale, values[4] * raster_scale);
+        raster_height - values[5] * raster_scale, values[4] * raster_scale);
     plutovg_canvas_set_matrix(canvas, &matrix);
     return true;
 }
@@ -415,6 +447,8 @@ JSValue renderer_draw(JSContext *ctx, JSValueConst this_value, int argc, JSValue
         break;
     case 6: {
         if (argc < 2) return JS_ThrowTypeError(ctx, "missing clear color");
+        // Change surfaces only at a full-screen clear with no retained clip.
+        if (!save_depth && active_raster != requested_raster) select_raster(requested_raster);
         plutovg_color_t background = color(ctx, args[1]);
         plutovg_surface_clear(surface, &background);
         top_dirty = true;
@@ -447,6 +481,10 @@ JSValue renderer_draw(JSContext *ctx, JSValueConst this_value, int argc, JSValue
     case 13:
         if (argc < 2) return JS_ThrowTypeError(ctx, "missing gradient");
         return retain_paint(ctx, args[1]);
+    case 14:
+        if (argc < 2) return JS_ThrowTypeError(ctx, "missing raster budget");
+        requested_raster = JS_ToBool(ctx, args[1]) ? FAST_RASTER : NORMAL_RASTER;
+        break;
     }
     return JS_UNDEFINED;
 }

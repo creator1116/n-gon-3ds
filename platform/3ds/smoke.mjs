@@ -40,6 +40,19 @@ evaluate("bootGame(html)");
 assert.equal(evaluate("localSettings.isAllowed"), true);
 evaluate("document.getElementById('seed').value = '1942'");
 assert.equal(evaluate(`(() => {
+    const previousBullets = bullet;
+    let followCalls = 0;
+    try {
+        ctx.rendering = false;
+        bullet = [{ isFollowingNeedle: true, followPlayer() { ++followCalls; } }];
+        b.bulletDraw();
+        return followCalls;
+    } finally {
+        bullet = previousBullets;
+        ctx.rendering = true;
+    }
+})()`), 1);
+assert.equal(evaluate(`(() => {
     const tree = document.createElement("div");
     tree.innerHTML = '<span id="0">first</span><span id="0">second</span>';
     document.body.appendChild(tree);
