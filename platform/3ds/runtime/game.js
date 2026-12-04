@@ -9,6 +9,7 @@ let nextSave = 0;
 let menuStarted = false;
 const simulationStep = 1000 / 60;
 const maxStepsPerVBlank = 3;
+const transientStallLimit = 150;
 const renderEvery = 2;
 let stepTime;
 let ticksSinceDraw = renderEvery;
@@ -21,6 +22,8 @@ let timingStart;
 let timingSteps = 0;
 let timingFrames = 0;
 let timingLabel = "60 TPS / 30 FPS target";
+const rasterIncreaseThreshold = [14.5, 17.5, 21.5];
+const rasterDecreaseThreshold = [0, 11.5, 12, 16];
 let rasterTier = 0;
 let averageFrameWork = 0;
 let rasterChangeSince;
@@ -178,9 +181,10 @@ function hudText() {
 
 function runSimulation(now) {
     stepTime ??= now - simulationStep;
-    // Discard excess time after sleep, a level load, or a large stall. A busy
-    // frame can catch up without trapping the game in an unbounded loop.
-    stepTime = Math.max(stepTime, now - simulationStep * maxStepsPerVBlank);
+    // Keep up to two extra ticks after a brief stall and let later frames
+    // catch up. Large clock jumps still reset to one loop's worth of work.
+    const backlogLimit = maxStepsPerVBlank + (now - stepTime <= transientStallLimit ? 2 : 0);
+    stepTime = Math.max(stepTime, now - simulationStep * backlogLimit);
     const due = Math.min(maxStepsPerVBlank, Math.floor((now - stepTime + 0.05) / simulationStep));
     advanceTimers(now);
     if (!due) return;
@@ -209,8 +213,8 @@ function updateRasterBudget(started, running) {
     }
     const work = __clock() - started;
     averageFrameWork += (Math.min(work, 50) - averageFrameWork) / 8;
-    const increase = rasterTier < 2 && averageFrameWork > (rasterTier === 0 ? 14.5 : 17.5);
-    const decrease = rasterTier > 0 && averageFrameWork < (rasterTier === 2 ? 12 : 11.5);
+    const increase = rasterTier < 3 && averageFrameWork > rasterIncreaseThreshold[rasterTier];
+    const decrease = rasterTier > 0 && averageFrameWork < rasterDecreaseThreshold[rasterTier];
     if (!increase && !decrease) {
         rasterChangeSince = undefined;
         return;
@@ -263,7 +267,7 @@ function gameFrame(held, pressed, moveX, moveY, stickX, stickY, touchY = -1, pre
         nextHud = started + 200;
     }
     if (performance.now() >= nextSave) {
-        flushSave();
+        flushSave(true);
         nextSave = performance.now() + 2000;
     }
     updateRasterBudget(started, mode === "run");

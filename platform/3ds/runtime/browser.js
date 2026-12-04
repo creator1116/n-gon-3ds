@@ -79,8 +79,12 @@ function setInterval(callback, delay, ...args) {
 const clearInterval = clearTimeout;
 
 function advanceTimers(now) {
-    for (const [id, timer] of [...timers]) {
-        if (!timers.has(id) || timer.time > now) continue;
+    const cutoff = nextCallbackId;
+    for (const id of timers.keys()) {
+        // Callbacks registered by a callback belong to the next pass.
+        if (id >= cutoff) break;
+        const timer = timers.get(id);
+        if (timer.time > now) continue;
         if (timer.interval) timer.time = now + timer.interval;
         else timers.delete(id);
         timer.callback(...timer.args);
@@ -91,7 +95,9 @@ function advanceFrame(now, mainCycle) {
     animationTime = now;
     let ranMainCycle = false;
     try {
-        for (const id of [...frames.keys()]) {
+        const cutoff = nextCallbackId;
+        for (const id of frames.keys()) {
+            if (id >= cutoff) break;
             const frame = frames.get(id);
             frames.delete(id);
             if (frame === mainCycle) {
@@ -111,6 +117,7 @@ function advanceFrame(now, mainCycle) {
 
 const persisted = new Map(Object.entries(JSON.parse(__readSave() || "{}")));
 let saveDirty = false;
+let savePending = false;
 const localStorage = {
     get length() { return persisted.size; },
     key(index) { return [...persisted.keys()][index] ?? null; },
@@ -125,8 +132,19 @@ const localStorage = {
     removeItem(key) { saveDirty = persisted.delete(String(key)) || saveDirty; },
 };
 window.localStorage = localStorage;
-function flushSave() {
-    if (saveDirty && __writeSave(JSON.stringify(Object.fromEntries(persisted)))) saveDirty = false;
+function flushSave(background = false) {
+    if (savePending) {
+        const result = __pollSave(!background);
+        if (result === 0) return;
+        saveDirty ||= result < 0;
+        savePending = false;
+    }
+    if (!saveDirty) return;
+    const snapshot = JSON.stringify(Object.fromEntries(persisted));
+    if (background && typeof __queueSave === "function" && __queueSave(snapshot)) {
+        savePending = true;
+        saveDirty = false;
+    } else if (__writeSave(snapshot)) saveDirty = false;
 }
 
 const entities = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " " };

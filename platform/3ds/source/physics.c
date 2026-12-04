@@ -26,7 +26,8 @@ enum SolverField {
     FRICTION, STATIC_FRICTION, RESTITUTION, BOUNDS, POSITION_IMPULSE, TOTAL_CONTACTS, PENETRATION, SLOP,
     TIME_SCALE, AIR_FRICTION, FORCE, MASS, TORQUE, INERTIA, SPEED, ANGULAR_SPEED, PARTS, VERTICES, AXES,
     COLLISION_FILTER, CATEGORY, MASK, GROUP, INDEX, BODY_A, BODY_B, POINT_A, POINT_B, ANGLE_A, ANGLE_B,
-    LENGTH, STIFFNESS, DAMPING, ANGULAR_STIFFNESS, CONSTRAINT_IMPULSE, ID, FIELD_COUNT
+    LENGTH, STIFFNESS, DAMPING, ANGULAR_STIFFNESS, CONSTRAINT_IMPULSE, ID,
+    TIME_UPDATED, DEPTH, PAIR, SUPPORTS, CONTACT_TABLE, VERTEX_BODY, FIELD_COUNT
 };
 
 static JSAtom solver_atoms[FIELD_COUNT];
@@ -38,6 +39,7 @@ static const char *solver_names[FIELD_COUNT] = {
     "timeScale", "frictionAir", "force", "mass", "torque", "inertia", "speed", "angularSpeed", "parts", "vertices", "axes",
     "collisionFilter", "category", "mask", "group", "index", "bodyA", "bodyB", "pointA", "pointB", "angleA", "angleB",
     "length", "stiffness", "damping", "angularStiffness", "constraintImpulse", "id",
+    "timeUpdated", "depth", "pair", "supports", "contacts", "body",
 };
 
 typedef struct {
@@ -457,6 +459,93 @@ static JSValue collision_contact(JSContext *ctx, JSValueConst self, int argc, JS
     JSValue result = contact_manifold(ctx, args[0], args[1], &a, &b, args[2]);
     JS_FreeValue(ctx, a.vertices);
     JS_FreeValue(ctx, b.vertices);
+    return result;
+}
+
+static bool pair_materials(JSContext *ctx, JSValueConst a, JSValueConst b, double values[5])
+{
+    static const enum SolverField fields[] = {INVERSE_MASS, FRICTION, STATIC_FRICTION, RESTITUTION, SLOP};
+    for (unsigned i = 0; i < sizeof(fields) / sizeof(fields[0]); ++i) {
+        JSValue left = JS_GetProperty(ctx, a, solver_atoms[fields[i]]);
+        JSValue right = JS_GetProperty(ctx, b, solver_atoms[fields[i]]);
+        const bool numeric = JS_IsNumber(left) && JS_IsNumber(right);
+        const double x = numeric ? number(ctx, left) : 0, y = numeric ? number(ctx, right) : 0;
+        JS_FreeValue(ctx, right);
+        JS_FreeValue(ctx, left);
+        if (!numeric) return false;
+        if (!i) values[i] = x + y;
+        else if (i == 1) values[i] = x < y ? x : y;
+        else values[i] = x > y ? x : y;
+    }
+    return true;
+}
+
+static JSValue update_pair(JSContext *ctx, JSValueConst self, int argc, JSValueConst *args)
+{
+    (void)self;
+    if (argc < 4) return JS_FALSE;
+    JSValueConst pair = args[0], collision = args[1];
+    JSValue supports = JS_GetProperty(ctx, collision, solver_atoms[SUPPORTS]);
+    JSValue a = JS_GetProperty(ctx, collision, solver_atoms[PARENT_A]);
+    JSValue b = JS_GetProperty(ctx, collision, solver_atoms[PARENT_B]);
+    const uint32_t count = count_values(ctx, supports);
+    uint32_t indices[2] = {0};
+    JSValue vertices[2] = {JS_UNDEFINED, JS_UNDEFINED};
+    double material[5];
+    JSValue result = JS_FALSE;
+    if (count <= 2 && pair_materials(ctx, a, b, material)) {
+        JSValue body_vertices = JS_GetProperty(ctx, a, solver_atoms[VERTICES]);
+        const uint32_t a_count = count_values(ctx, body_vertices);
+        JS_FreeValue(ctx, body_vertices);
+        bool valid = true;
+        for (uint32_t i = 0; i < count; ++i) {
+            vertices[i] = JS_GetPropertyUint32(ctx, supports, i);
+            JSValue owner = JS_GetProperty(ctx, vertices[i], solver_atoms[VERTEX_BODY]);
+            const bool belongs_to_a = JS_IsObject(owner) && JS_VALUE_GET_PTR(owner) == JS_VALUE_GET_PTR(a);
+            JS_FreeValue(ctx, owner);
+            const double vertex_index = read_number(ctx, vertices[i], solver_atoms[INDEX]);
+            if (!(vertex_index >= 0 && vertex_index <= UINT32_MAX - a_count && floor(vertex_index) == vertex_index)) {
+                valid = false;
+                break;
+            }
+            indices[i] = (uint32_t)vertex_index + (belongs_to_a ? 0 : a_count);
+        }
+        if (valid) {
+            static const enum SolverField fields[] = {INVERSE_MASS, FRICTION, STATIC_FRICTION, RESTITUTION, SLOP};
+            JSValue table = JS_GetProperty(ctx, pair, solver_atoms[CONTACT_TABLE]);
+            JSValue active = JS_GetProperty(ctx, pair, solver_atoms[CONTACTS]);
+            JS_SetProperty(ctx, pair, solver_atoms[ACTIVE], JS_TRUE);
+            JS_SetProperty(ctx, pair, solver_atoms[TIME_UPDATED], JS_DupValue(ctx, args[2]));
+            JS_SetProperty(ctx, pair, solver_atoms[COLLISION], JS_DupValue(ctx, collision));
+            JS_SetProperty(ctx, pair, solver_atoms[SEPARATION], JS_GetProperty(ctx, collision, solver_atoms[DEPTH]));
+            for (unsigned i = 0; i < sizeof(fields) / sizeof(fields[0]); ++i) {
+                JS_SetProperty(ctx, pair, solver_atoms[fields[i]], JS_NewFloat64(ctx, material[i]));
+            }
+            JS_SetProperty(ctx, collision, solver_atoms[PAIR], JS_DupValue(ctx, pair));
+            result = JS_TRUE;
+            for (uint32_t i = 0; i < count; ++i) {
+                JSValue contact = JS_GetPropertyUint32(ctx, table, indices[i]);
+                if (!JS_ToBool(ctx, contact)) {
+                    JS_FreeValue(ctx, contact);
+                    contact = JS_Call(ctx, args[3], JS_UNDEFINED, 1, &vertices[i]);
+                    if (JS_IsException(contact)) {
+                        result = contact;
+                        break;
+                    }
+                    JS_SetPropertyUint32(ctx, table, indices[i], JS_DupValue(ctx, contact));
+                }
+                JS_SetPropertyUint32(ctx, active, i, contact);
+            }
+            if (!JS_IsException(result)) JS_SetProperty(ctx, active, length_atom, JS_NewUint32(ctx, count));
+            JS_FreeValue(ctx, table);
+            JS_FreeValue(ctx, active);
+        }
+    }
+    JS_FreeValue(ctx, vertices[0]);
+    JS_FreeValue(ctx, vertices[1]);
+    JS_FreeValue(ctx, a);
+    JS_FreeValue(ctx, b);
+    JS_FreeValue(ctx, supports);
     return result;
 }
 
@@ -1417,6 +1506,7 @@ void physics_install(JSContext *ctx, JSValueConst global)
     JS_SetPropertyStr(ctx, global, "__containsMatterPoint", JS_NewCFunction(ctx, contains_point, "__containsMatterPoint", 2));
     JS_SetPropertyStr(ctx, global, "__findMatterSupports", JS_NewCFunction(ctx, find_supports, "__findMatterSupports", 5));
     JS_SetPropertyStr(ctx, global, "__matterContact", JS_NewCFunction(ctx, collision_contact, "__matterContact", 3));
+    JS_SetPropertyStr(ctx, global, "__updateMatterPair", JS_NewCFunction(ctx, update_pair, "__updateMatterPair", 4));
     JS_SetPropertyStr(ctx, global, "__cacheMatterPolygons", JS_NewCFunction(ctx, cache_polygons, "__cacheMatterPolygons", 1));
     JS_SetPropertyStr(ctx, global, "__solveMatterVelocity", JS_NewCFunction(ctx, solve_velocity, "__solveMatterVelocity", 7));
     JS_SetPropertyStr(ctx, global, "__solveMatterPosition", JS_NewCFunction(ctx, solve_position, "__solveMatterPosition", 4));

@@ -22,6 +22,12 @@ function installNativePhysics() {
     Matter.Bounds.update = __updateMatterBounds;
     installNativeSolvers();
     installNativeQueries();
+    const originalPairUpdate = Matter.Pair.update;
+    const originalContactCreate = Matter.Contact.create;
+    Matter.Pair.update = (pair, collision, time) => {
+        if (Matter.Contact.create !== originalContactCreate ||
+            !__updateMatterPair(pair, collision, time, originalContactCreate)) originalPairUpdate(pair, collision, time);
+    };
     const constraint = Matter.Constraint;
     const wakeBody = body => Matter.Sleeping.set(body, false);
     constraint.preSolveAll = bodies => __warmMatterConstraints(bodies);

@@ -86,14 +86,12 @@ static JSValue read_storage(JSContext *ctx, const char *path)
     return value;
 }
 
-static JSValue write_storage(JSContext *ctx, JSValueConst value, const char *path, const char *temp_path)
+static bool write_storage_file(const char *data, size_t length, const char *path, const char *temp_path)
 {
-    size_t length;
-    const char *data = JS_ToCStringLen(ctx, &length, value);
-    if (!data) return JS_EXCEPTION;
+    if (length > SAVE_LIMIT) return false;
     mkdir("sdmc:/3ds", 0777);
     mkdir(SAVE_DIRECTORY, 0777);
-    FILE *file = length <= SAVE_LIMIT ? fopen(temp_path, "wb") : NULL;
+    FILE *file = fopen(temp_path, "wb");
     bool ok = false;
     if (file) {
         ok = fwrite(data, 1, length, file) == length;
@@ -101,8 +99,7 @@ static JSValue write_storage(JSContext *ctx, JSValueConst value, const char *pat
         if (ok) ok = rename(temp_path, path) == 0;
         if (!ok) remove(temp_path);
     }
-    JS_FreeCString(ctx, data);
-    return JS_NewBool(ctx, ok);
+    return ok;
 }
 
 static JSValue read_saves(JSContext *ctx, JSValueConst self, int argc, JSValueConst *args, int checkpoint)
@@ -121,8 +118,67 @@ static JSValue write_saves(JSContext *ctx, JSValueConst self, int argc, JSValueC
 {
     (void)self;
     if (!argc) return JS_FALSE;
-    return write_storage(ctx, args[0], checkpoint ? CHECKPOINT_FILE : SAVE_FILE,
+    size_t length;
+    const char *data = JS_ToCStringLen(ctx, &length, args[0]);
+    if (!data) return JS_EXCEPTION;
+    const bool ok = write_storage_file(data, length, checkpoint ? CHECKPOINT_FILE : SAVE_FILE,
         checkpoint ? TEMP_CHECKPOINT : TEMP_SAVE);
+    JS_FreeCString(ctx, data);
+    return JS_NewBool(ctx, ok);
+}
+
+typedef struct {
+    size_t length;
+    char data[];
+} SaveJob;
+
+static Thread save_thread;
+
+static void save_worker(void *data)
+{
+    SaveJob *job = data;
+    const bool ok = write_storage_file(job->data, job->length, SAVE_FILE, TEMP_SAVE);
+    free(job);
+    threadExit(ok ? 1 : -1);
+}
+
+static int finish_background_save(bool wait)
+{
+    if (!save_thread) return 1;
+    // A polling timeout is a nonzero status even when R_FAILED is false.
+    if (threadJoin(save_thread, wait ? U64_MAX : 0) != 0) return 0;
+    const int result = threadGetExitCode(save_thread);
+    threadFree(save_thread);
+    save_thread = NULL;
+    return result;
+}
+
+static JSValue poll_save(JSContext *ctx, JSValueConst self, int argc, JSValueConst *args)
+{
+    (void)self;
+    return JS_NewInt32(ctx, finish_background_save(argc && JS_ToBool(ctx, args[0])));
+}
+
+static JSValue queue_save(JSContext *ctx, JSValueConst self, int argc, JSValueConst *args)
+{
+    (void)self;
+    if (!argc || save_thread) return JS_FALSE;
+    size_t length;
+    const char *data = JS_ToCStringLen(ctx, &length, args[0]);
+    if (!data) return JS_EXCEPTION;
+    SaveJob *job = length <= SAVE_LIMIT ? malloc(sizeof(*job) + length) : NULL;
+    if (job) {
+        job->length = length;
+        memcpy(job->data, data, length);
+    }
+    JS_FreeCString(ctx, data);
+    if (!job) return JS_FALSE;
+    s32 priority = 0x30;
+    svcGetThreadPriority(&priority, CUR_THREAD_HANDLE);
+    if (priority < 0x3f) ++priority;
+    save_thread = threadCreate(save_worker, job, 32 * 1024, priority, 0, false);
+    if (!save_thread) free(job);
+    return JS_NewBool(ctx, save_thread != NULL);
 }
 
 static JSValue input_text(JSContext *ctx, JSValueConst self, int argc, JSValueConst *args)
@@ -216,6 +272,8 @@ static bool setup_game(JSContext *ctx, JSValueConst global)
     add_function(ctx, global, "__loadScript", load_script, 1);
     JS_SetPropertyStr(ctx, global, "__readSave", JS_NewCFunctionMagic(ctx, read_saves, "__readSave", 0, JS_CFUNC_generic_magic, 0));
     JS_SetPropertyStr(ctx, global, "__writeSave", JS_NewCFunctionMagic(ctx, write_saves, "__writeSave", 1, JS_CFUNC_generic_magic, 0));
+    add_function(ctx, global, "__queueSave", queue_save, 1);
+    add_function(ctx, global, "__pollSave", poll_save, 1);
     JS_SetPropertyStr(ctx, global, "__readCheckpoint", JS_NewCFunctionMagic(ctx, read_saves, "__readCheckpoint", 0, JS_CFUNC_generic_magic, 1));
     JS_SetPropertyStr(ctx, global, "__writeCheckpoint", JS_NewCFunctionMagic(ctx, write_saves, "__writeCheckpoint", 1, JS_CFUNC_generic_magic, 1));
     add_function(ctx, global, "__readLocalLevel", read_level, 0);
@@ -287,10 +345,6 @@ int main(void)
     const u32 exit_keys = KEY_START | KEY_SELECT;
     bool show_console = true;
     bool presented = false;
-    u64 last_present = 0;
-    // The simulation already limits normal rendering to one draw per two
-    // ticks. Leave margin for consecutive VBlanks when recovering a draw.
-    const u64 minimum_present_ticks = SYSCLOCK_ARM11 / 63;
     while (aptMainLoop()) {
         hidScanInput();
         u32 held = hidKeysHeld();
@@ -310,12 +364,13 @@ int main(void)
             if (!playing) { puts("START + SELECT to exit."); show_console = true; }
         }
         uint16_t *top = (uint16_t *)gfxGetFramebuffer(GFX_TOP, GFX_LEFT, NULL, NULL);
-        u64 now = svcGetSystemTick();
-        presented = graphics_ready && now - last_present >= minimum_present_ticks && renderer_copy_to_screen(top);
+        // Submit a new buffer as soon as GSP has consumed the previous one.
+        // The simulation controls draw cadence even if a late draw finishes
+        // shortly after its predecessor was submitted.
+        presented = graphics_ready && !gspIsPresentPending(GFX_TOP) && renderer_copy_to_screen(top);
         if (presented) {
             GSPGPU_FlushDataCache(top, GAME_WIDTH * GAME_HEIGHT * sizeof(*top));
             gfxScreenSwapBuffers(GFX_TOP, false);
-            last_present = svcGetSystemTick();
         }
         uint16_t *bottom = (uint16_t *)gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, NULL, NULL);
         if ((playing && renderer_copy_hud(bottom)) || show_console) {
@@ -337,6 +392,7 @@ int main(void)
         JS_FreeContext(ctx);
     }
     if (runtime) JS_FreeRuntime(runtime);
+    finish_background_save(true);
     renderer_destroy();
     if (romfs_ready) romfsExit();
     if (extended_input) irrstExit();

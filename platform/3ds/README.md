@@ -1,6 +1,6 @@
 # n-gon on New Nintendo 3DS XL
 
-This experimental homebrew port runs the existing n-gon JavaScript and Matter.js in QuickJS. The game view normally renders at 320 × 192. Under sustained load it can drop to 240 × 144 or 200 × 120 and simplify default outlines on opaque regular enemies. The render always scales to the 400 × 240 top screen. The bottom screen shows the HUD and menus at its native resolution. The game scripts and runtime are packaged into the `.3dsx` so it can run offline.
+This experimental homebrew port runs the existing n-gon JavaScript and Matter.js in QuickJS. The game view normally renders at 320 × 192. Under sustained load it can drop to 240 × 144, 200 × 120, or 160 × 96 and simplify default outlines on opaque regular enemies. The render always scales to the 400 × 240 top screen. The bottom screen shows the HUD and menus at its native resolution. The game scripts and runtime are packaged into the `.3dsx` so it can run offline.
 
 Copy `n-gon.3dsx` to `/3ds/n-gon/n-gon.3dsx` on the SD card and open it from the Homebrew Launcher. The port stores saves in `/3ds/n-gon/save.json`.
 

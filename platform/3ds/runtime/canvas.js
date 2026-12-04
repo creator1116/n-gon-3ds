@@ -4,25 +4,26 @@ class DOMPoint {
 }
 
 class DOMMatrix {
-    constructor(values = [1, 0, 0, 1, 0, 0]) {
-        [this.a, this.b, this.c, this.d, this.e, this.f] = values;
+    constructor(a = 1, b = 0, c = 0, d = 1, e = 0, f = 0) {
+        if (typeof a !== "number") [a, b, c, d, e, f] = a;
+        this.a = a; this.b = b; this.c = c; this.d = d; this.e = e; this.f = f;
     }
     get values() { return [this.a, this.b, this.c, this.d, this.e, this.f]; }
     nativeValues() { return this.packed ??= Float64Array.of(this.a, this.b, this.c, this.d, this.e, this.f); }
     multiply(other) {
         const { a, b, c, d, e, f } = this;
-        return new DOMMatrix([
+        return new DOMMatrix(
             a * other.a + c * other.b, b * other.a + d * other.b,
             a * other.c + c * other.d, b * other.c + d * other.d,
             a * other.e + c * other.f + e, b * other.e + d * other.f + f,
-        ]);
+        );
     }
     translate(x, y) {
         const { a, b, c, d, e, f } = this;
-        return new DOMMatrix([a, b, c, d, a * x + c * y + e, b * x + d * y + f]);
+        return new DOMMatrix(a, b, c, d, a * x + c * y + e, b * x + d * y + f);
     }
     scale(x, y = x) {
-        return new DOMMatrix([this.a * x, this.b * x, this.c * y, this.d * y, this.e, this.f]);
+        return new DOMMatrix(this.a * x, this.b * x, this.c * y, this.d * y, this.e, this.f);
     }
     rotate(degrees) {
         return this.rotateRadians(degrees * Math.PI / 180);
@@ -30,13 +31,13 @@ class DOMMatrix {
     rotateRadians(angle) {
         const { a, b, c, d, e, f } = this;
         const cosine = Math.cos(angle), sine = Math.sin(angle);
-        return new DOMMatrix([a * cosine + c * sine, b * cosine + d * sine,
-            -a * sine + c * cosine, -b * sine + d * cosine, e, f]);
+        return new DOMMatrix(a * cosine + c * sine, b * cosine + d * sine,
+            -a * sine + c * cosine, -b * sine + d * cosine, e, f);
     }
     inverse() {
         const { a, b, c, d, e, f } = this;
         const det = a * d - b * c;
-        return new DOMMatrix([d / det, -b / det, -c / det, a / det, (c * f - d * e) / det, (b * e - a * f) / det]);
+        return new DOMMatrix(d / det, -b / det, -c / det, a / det, (c * f - d * e) / det, (b * e - a * f) / det);
     }
     transformPoint(point) {
         return new DOMPoint(this.a * point.x + this.c * point.y + this.e, this.b * point.x + this.d * point.y + this.f);
@@ -223,21 +224,26 @@ class CanvasContext {
     reset() {
         Object.assign(this, canvasDefaults);
         this.stack = [];
+        this.stackDepth = 0;
         this.matrix = new DOMMatrix();
         this.dashes = [];
         this.path = new Path2D();
         if (this.visible) __drawing(4);
     }
     save() {
-        const state = { matrix: this.matrix, dashes: this.dashes, nativeClip: false };
+        const state = this.stack[this.stackDepth++] ??= {};
+        state.matrix = this.matrix;
+        state.dashes = this.dashes;
+        state.nativeClip = false;
         for (const key of canvasStateKeys) state[key] = this[key];
-        this.stack.push(state);
     }
     restore() {
-        if (!this.stack.length) return;
-        const state = this.stack.pop();
+        if (!this.stackDepth) return;
+        const state = this.stack[--this.stackDepth];
         if (state.nativeClip) __drawing(3);
-        Object.assign(this, state);
+        this.matrix = state.matrix;
+        this.dashes = state.dashes;
+        for (const key of canvasStateKeys) this[key] = state[key];
     }
     beginPath() { this.path.reset(); }
     moveTo(x, y) { if (this.rendering) this.path.moveTo(x, y); }
@@ -252,10 +258,13 @@ class CanvasContext {
     translate(x, y) { this.matrix = this.matrix.translate(x, y); }
     scale(x, y) { this.matrix = this.matrix.scale(x, y); }
     rotate(angle) { this.matrix = this.matrix.rotateRadians(angle); }
-    transform(...values) { this.matrix = this.matrix.multiply(new DOMMatrix(values)); }
-    setTransform(...values) { this.matrix = values.length === 1 ? values[0] : new DOMMatrix(values); }
+    transform(a, b, c, d, e, f) { this.matrix = this.matrix.multiply(new DOMMatrix(a, b, c, d, e, f)); }
+    setTransform(a, b, c, d, e, f) { this.matrix = arguments.length === 1 ? a : new DOMMatrix(a, b, c, d, e, f); }
     resetTransform() { this.matrix = new DOMMatrix(); }
-    getTransform() { return new DOMMatrix(this.matrix.values); }
+    getTransform() {
+        const { a, b, c, d, e, f } = this.matrix;
+        return new DOMMatrix(a, b, c, d, e, f);
+    }
     isVisible(left, top, right, bottom, padding = 1) {
         const { a, b, c, d, e, f } = this.matrix;
         const x = (left + right) / 2, y = (top + bottom) / 2;
@@ -300,7 +309,7 @@ class CanvasContext {
     stroke(path = this.path) { this.paint(1, path); }
     clip(path, rule) {
         if (!this.rendering) return;
-        const saved = this.stack[this.stack.length - 1];
+        const saved = this.stack[this.stackDepth - 1];
         if (saved && !saved.nativeClip) {
             __drawing(2);
             saved.nativeClip = true;

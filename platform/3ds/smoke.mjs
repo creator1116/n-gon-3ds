@@ -26,6 +26,19 @@ const sandbox = vm.createContext({
 const run = (source, filename) => vm.runInContext(source, sandbox, { filename });
 const evaluate = source => run(source, "smoke-test");
 for (const file of ["browser.js", "canvas.js", "physics.js", "menu.js", "game.js"]) run(readFileSync(new URL(file, runtime), "utf8"), file);
+let queuedSave;
+sandbox.__queueSave = text => { queuedSave = JSON.parse(text); return true; };
+sandbox.__pollSave = wait => wait ? -1 : 0;
+evaluate(`localStorage.setItem("save-order", "first"); flushSave(true);`);
+assert.equal(queuedSave["save-order"], "first");
+evaluate(`localStorage.setItem("save-order", "latest"); flushSave(true);`);
+assert.equal(queuedSave["save-order"], "first");
+evaluate("flushSave()");
+assert.equal(savedSettings["save-order"], "latest");
+evaluate(`localStorage.removeItem("save-order"); flushSave();`);
+delete sandbox.__queueSave;
+delete sandbox.__pollSave;
+
 assert.equal(evaluate(`(() => {
     const path = new Path2D();
     path.moveTo(0, 0);
@@ -83,6 +96,12 @@ const startDraws = operations.get(6);
 for (let i = 0; i < 180; i++) await frame();
 assert.equal(evaluate("simulation.cycle") - startCycle, 180);
 assert.equal(operations.get(6) - startDraws, 90);
+const beforeBriefStall = evaluate("simulation.cycle");
+time += 4 * (1000 / 60);
+await frame();
+assert.equal(evaluate("simulation.cycle") - beforeBriefStall, 3);
+await frame();
+assert.equal(evaluate("simulation.cycle") - beforeBriefStall, 6);
 const beforeStall = evaluate("simulation.cycle");
 const beforeStallDraws = operations.get(6);
 time += 1000;

@@ -16,8 +16,8 @@ static unsigned save_depth;
 static JSClassID path_class;
 static JSClassID paint_class;
 
-enum { NORMAL_RASTER = 0, FAST_RASTER, HALF_RASTER, RASTER_COUNT };
-static const int raster_numerators[RASTER_COUNT] = {8, 6, 5};
+enum { NORMAL_RASTER = 0, FAST_RASTER, HALF_RASTER, COMBAT_RASTER, RASTER_COUNT };
+static const int raster_numerators[RASTER_COUNT] = {8, 6, 5, 4};
 static plutovg_surface_t *raster_surfaces[RASTER_COUNT];
 static plutovg_canvas_t *raster_canvases[RASTER_COUNT];
 static unsigned active_raster, requested_raster;
@@ -92,7 +92,14 @@ bool renderer_copy_to_screen(uint16_t *framebuffer)
         } else {
             const uint32_t *input = pixels + source * raster_height;
             uint16_t *output = framebuffer;
-            if (active_raster == HALF_RASTER) {
+            if (active_raster == COMBAT_RASTER) {
+                for (int row = 0; row < raster_height; row += 2) {
+                    output[0] = output[1] = rgb565(input[0]);
+                    output[2] = output[3] = output[4] = rgb565(input[1]);
+                    input += 2;
+                    output += 5;
+                }
+            } else if (active_raster == HALF_RASTER) {
                 for (int row = 0; row < raster_height; ++row) {
                     output[0] = output[1] = rgb565(*input++);
                     output += 2;
