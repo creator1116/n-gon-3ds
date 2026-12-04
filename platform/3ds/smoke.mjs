@@ -18,7 +18,7 @@ const sandbox = vm.createContext({
 });
 const run = (source, filename) => vm.runInContext(source, sandbox, { filename });
 const evaluate = source => run(source, "smoke-test");
-for (const file of ["browser.js", "canvas.js", "game.js"]) run(readFileSync(new URL(file, runtime), "utf8"), file);
+for (const file of ["browser.js", "canvas.js", "physics.js", "game.js"]) run(readFileSync(new URL(file, runtime), "utf8"), file);
 sandbox.html = readFileSync(new URL("index.html", root), "utf8");
 evaluate("bootGame(html)");
 async function frame(held = 0, pressed = 0, moveX = 0) {

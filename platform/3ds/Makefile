@@ -19,7 +19,8 @@ CPPFLAGS := -D__3DS__ -I$(CTRU)/include -I$(QUICKJS) -I$(PLUTOVG)/include
 QJS_SRC := quickjs dtoa libregexp libunicode
 VG_SRC := plutovg-blend plutovg-canvas plutovg-font plutovg-matrix plutovg-paint plutovg-path \
           plutovg-rasterize plutovg-surface plutovg-ft-math plutovg-ft-raster plutovg-ft-stroker
-OBJECTS := $(BUILD)/main.o $(BUILD)/renderer.o $(addprefix $(BUILD)/,$(addsuffix .o,$(QJS_SRC) $(VG_SRC)))
+HOST_OBJECTS := $(BUILD)/main.o $(BUILD)/renderer.o $(BUILD)/physics.o
+OBJECTS := $(HOST_OBJECTS) $(addprefix $(BUILD)/,$(addsuffix .o,$(QJS_SRC) $(VG_SRC)))
 
 .PHONY: all deps smoke FORCE
 all: n-gon.3dsx
@@ -39,7 +40,7 @@ $(FONT)/Abel-Regular.ttf $(FONT)/OFL.txt:
 	curl --fail --silent --show-error --location https://raw.githubusercontent.com/google/fonts/3b99d83d2625944fc0b8bd328d793fa819b92381/ofl/abel/$(@F) --output $@.tmp
 	mv $@.tmp $@
 
-$(BUILD)/main.o $(BUILD)/renderer.o: $(BUILD)/%.o: source/%.c | deps
+$(HOST_OBJECTS): $(BUILD)/%.o: source/%.c | deps
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Wall -Wextra -c $< -o $@
 
 $(addprefix $(BUILD)/,$(addsuffix .o,$(QJS_SRC))): $(BUILD)/%.o: | deps

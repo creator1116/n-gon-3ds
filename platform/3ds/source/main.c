@@ -6,6 +6,7 @@
 #include <sys/stat.h>
 
 #include "quickjs.h"
+#include "physics.h"
 #include "renderer.h"
 
 #define SAVE_DIRECTORY "sdmc:/3ds/n-gon"
@@ -170,6 +171,7 @@ static void add_function(JSContext *ctx, JSValueConst object, const char *name,
 
 static bool setup_game(JSContext *ctx, JSValueConst global)
 {
+    physics_install(ctx, global);
     add_function(ctx, global, "__clock", clock_ms, 0);
     add_function(ctx, global, "__loadScript", load_script, 1);
     add_function(ctx, global, "__readSave", read_save, 0);
@@ -183,7 +185,7 @@ static bool setup_game(JSContext *ctx, JSValueConst global)
     add_function(ctx, console, "error", log_error, 1);
     JS_SetPropertyStr(ctx, global, "console", console);
 
-    const char *scripts[] = {"runtime/browser.js", "runtime/canvas.js", "runtime/game.js"};
+    const char *scripts[] = {"runtime/browser.js", "runtime/canvas.js", "runtime/physics.js", "runtime/game.js"};
     for (unsigned i = 0; i < sizeof(scripts) / sizeof(scripts[0]); ++i) {
         if (!report_result(ctx, run_script(ctx, scripts[i]))) return false;
     }
@@ -240,6 +242,8 @@ int main(void)
     const u32 exit_keys = KEY_START | KEY_SELECT;
     bool show_console = true;
     bool presented = false;
+    u64 last_present = 0;
+    const u64 minimum_present_ticks = SYSCLOCK_ARM11 / 59;
     while (aptMainLoop()) {
         hidScanInput();
         u32 held = hidKeysHeld();
@@ -259,17 +263,21 @@ int main(void)
             if (!playing) { puts("START + SELECT to exit."); show_console = true; }
         }
         uint16_t *top = (uint16_t *)gfxGetFramebuffer(GFX_TOP, GFX_LEFT, NULL, NULL);
-        presented = graphics_ready && renderer_copy_to_screen(top);
+        u64 now = svcGetSystemTick();
+        presented = graphics_ready && now - last_present >= minimum_present_ticks && renderer_copy_to_screen(top);
         if (presented) {
             GSPGPU_FlushDataCache(top, GAME_WIDTH * GAME_HEIGHT * sizeof(*top));
             gfxScreenSwapBuffers(GFX_TOP, false);
+            last_present = svcGetSystemTick();
         }
         uint16_t *bottom = (uint16_t *)gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, NULL, NULL);
         if ((playing && renderer_copy_hud(bottom)) || show_console) {
             GSPGPU_FlushDataCache(bottom, HUD_WIDTH * GAME_HEIGHT * sizeof(*bottom));
             show_console = false;
         }
-        gspWaitForVBlank();
+        // Consume a VBlank that occurred during a long simulation frame.
+        // Forcing a fresh VBlank here would add another display interval.
+        gspWaitForEvent(GSPGPU_EVENT_VBlank0, false);
     }
 
     if (ctx) {
@@ -278,6 +286,7 @@ int main(void)
         JS_FreeValue(ctx, flush);
         JS_FreeValue(ctx, frame);
         JS_FreeValue(ctx, global);
+        physics_destroy(ctx);
         JS_FreeContext(ctx);
     }
     if (runtime) JS_FreeRuntime(runtime);

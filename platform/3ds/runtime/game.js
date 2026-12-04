@@ -27,6 +27,7 @@ let timingLabel = "60 TPS / 30 FPS target";
 function bootGame(html) {
     loadDocument(html);
     for (const script of document.querySelectorAll("script[src]")) __loadScript(script.src);
+    installNativePhysics();
     // The interactive web title uses SVG layout. The lower screen presents the
     // same start, tutorial and continue actions through native buttons.
     titlePage.stop();

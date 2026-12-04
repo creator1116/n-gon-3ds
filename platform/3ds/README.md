@@ -34,7 +34,11 @@ The desktop smoke tests run with `node platform/3ds/smoke.mjs` and `node platfor
 
 Normal gameplay uses the original Matter.js step of 1/60 second. The top screen draws every second simulation tick for a 30 FPS target. The bottom screen displays the measured tick and presentation rates. A stalled frame can process up to three simulation ticks before returning to display and input.
 
-The port filters off-screen drawing, reuses a cached path for nearby terrain, and uses flat fills for moving blocks. Both screens use RGB565. The runtime uploads a screen only when its pixels change.
+The port filters off-screen drawing, reuses a cached path for nearby terrain, and uses flat fills for moving blocks. Both screens use RGB565. The runtime uploads a screen only when its pixels change. Native kernels accelerate body transforms, bounds updates, collision detection, and the position and velocity solvers while retaining the bundled Matter.js simulation.
+
+### Azahar
+
+Use New 3DS mode and set **CPU Clock Speed** to **300%** when testing with Azahar 2127.1. That release ignores the homebrew CPU speedup request. The setting approximates the New 3DS CPU clock and leaves the emulated game speed limit at 100%. Compare the game's bottom-screen TPS and FPS with the emulator's speed percentage.
 
 ## Current scope
 
