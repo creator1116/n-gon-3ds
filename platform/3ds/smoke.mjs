@@ -19,6 +19,15 @@ const sandbox = vm.createContext({
 const run = (source, filename) => vm.runInContext(source, sandbox, { filename });
 const evaluate = source => run(source, "smoke-test");
 for (const file of ["browser.js", "canvas.js", "physics.js", "game.js"]) run(readFileSync(new URL(file, runtime), "utf8"), file);
+assert.equal(evaluate(`(() => {
+    const path = new Path2D();
+    path.moveTo(0, 0);
+    for (let i = 1; i < 16; i++) path.lineTo(i, i * 2);
+    path.closePath();
+    path.addPath(path, new DOMMatrix().translate(2, 3));
+    const data = path.buffer();
+    return [data.length, data[48], data[49], data[50], data[51], data[97]].join(',');
+})()`), "98,4,0,2,3,4");
 sandbox.html = readFileSync(new URL("index.html", root), "utf8");
 evaluate("bootGame(html)");
 async function frame(held = 0, pressed = 0, moveX = 0) {

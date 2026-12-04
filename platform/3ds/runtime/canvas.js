@@ -8,6 +8,7 @@ class DOMMatrix {
         [this.a, this.b, this.c, this.d, this.e, this.f] = values;
     }
     get values() { return [this.a, this.b, this.c, this.d, this.e, this.f]; }
+    nativeValues() { return this.packed ??= Float64Array.of(this.a, this.b, this.c, this.d, this.e, this.f); }
     multiply(other) {
         const { a, b, c, d, e, f } = this;
         return new DOMMatrix([
@@ -16,12 +17,21 @@ class DOMMatrix {
             a * other.e + c * other.f + e, b * other.e + d * other.f + f,
         ]);
     }
-    translate(x, y) { return this.multiply(new DOMMatrix([1, 0, 0, 1, x, y])); }
-    scale(x, y = x) { return this.multiply(new DOMMatrix([x, 0, 0, y, 0, 0])); }
+    translate(x, y) {
+        const { a, b, c, d, e, f } = this;
+        return new DOMMatrix([a, b, c, d, a * x + c * y + e, b * x + d * y + f]);
+    }
+    scale(x, y = x) {
+        return new DOMMatrix([this.a * x, this.b * x, this.c * y, this.d * y, this.e, this.f]);
+    }
     rotate(degrees) {
-        const angle = degrees * Math.PI / 180;
-        const c = Math.cos(angle), s = Math.sin(angle);
-        return this.multiply(new DOMMatrix([c, s, -s, c, 0, 0]));
+        return this.rotateRadians(degrees * Math.PI / 180);
+    }
+    rotateRadians(angle) {
+        const { a, b, c, d, e, f } = this;
+        const cosine = Math.cos(angle), sine = Math.sin(angle);
+        return new DOMMatrix([a * cosine + c * sine, b * cosine + d * sine,
+            -a * sine + c * cosine, -b * sine + d * cosine, e, f]);
     }
     inverse() {
         const { a, b, c, d, e, f } = this;
@@ -37,49 +47,78 @@ class DOMMatrix {
 // JavaScript-to-native cost independent of individual vertices.
 class Path2D {
     constructor(path) {
-        this.commands = [];
+        this.commands = new Float64Array(48);
         this.reset();
         if (path instanceof Path2D) this.addPath(path);
     }
     reset() {
-        this.commands.length = 0;
+        this.length = 0;
         this.hasPoint = false;
-        this.current = this.first = null;
         this.left = this.top = Infinity;
         this.right = this.bottom = -Infinity;
         this.packed = this.retained = null;
     }
-    record(op, ...coords) {
-        this.packed = this.retained = null;
-        this.commands.push(op, ...coords);
-        for (let i = 0; i < coords.length; i += 2) {
-            const x = coords[i], y = coords[i + 1];
-            if (x < this.left) this.left = x;
-            if (x > this.right) this.right = x;
-            if (y < this.top) this.top = y;
-            if (y > this.bottom) this.bottom = y;
+    reserve(count) {
+        const start = this.length;
+        this.length += count;
+        if (this.length > this.commands.length) {
+            const larger = new Float64Array(Math.max(this.length, this.commands.length * 2));
+            larger.set(this.commands.subarray(0, start));
+            this.commands = larger;
         }
+        this.packed = this.retained = null;
+        return start;
     }
-    buffer() { return this.packed ??= new Float64Array(this.commands); }
-    moveTo(x, y) { this.record(0, x, y); this.hasPoint = true; this.current = this.first = [x, y]; }
+    point(index, x, y) {
+        this.commands[index] = x;
+        this.commands[index + 1] = y;
+        if (x < this.left) this.left = x;
+        if (x > this.right) this.right = x;
+        if (y < this.top) this.top = y;
+        if (y > this.bottom) this.bottom = y;
+    }
+    buffer() { return this.packed ??= this.commands.subarray(0, this.length); }
+    moveTo(x, y) {
+        const offset = this.reserve(3);
+        this.commands[offset] = 0;
+        this.point(offset + 1, x, y);
+        this.hasPoint = true;
+        this.x = this.firstX = x;
+        this.y = this.firstY = y;
+    }
     lineTo(x, y) {
-        if (this.hasPoint) this.record(1, x, y);
-        else this.moveTo(x, y);
-        this.current = [x, y];
+        if (!this.hasPoint) { this.moveTo(x, y); return; }
+        const offset = this.reserve(3);
+        this.commands[offset] = 1;
+        this.point(offset + 1, x, y);
+        this.x = x;
+        this.y = y;
     }
     quadraticCurveTo(a, b, x, y) {
         if (!this.hasPoint) this.moveTo(a, b);
-        this.record(2, a, b, x, y);
-        this.current = [x, y];
+        const offset = this.reserve(5);
+        this.commands[offset] = 2;
+        this.point(offset + 1, a, b);
+        this.point(offset + 3, x, y);
+        this.x = x;
+        this.y = y;
     }
     bezierCurveTo(a, b, c, d, x, y) {
         if (!this.hasPoint) this.moveTo(a, b);
-        this.record(3, a, b, c, d, x, y);
-        this.current = [x, y];
+        const offset = this.reserve(7);
+        this.commands[offset] = 3;
+        this.point(offset + 1, a, b);
+        this.point(offset + 3, c, d);
+        this.point(offset + 5, x, y);
+        this.x = x;
+        this.y = y;
     }
     closePath() {
-        if (this.hasPoint) this.record(4);
-        this.current = this.first;
+        if (!this.hasPoint) return;
+        const offset = this.reserve(1);
+        this.commands[offset] = 4;
+        this.x = this.firstX;
+        this.y = this.firstY;
     }
     rect(x, y, width, height) {
         this.moveTo(x, y);
@@ -90,8 +129,8 @@ class Path2D {
     }
     arc(x, y, radius, start, end, ccw = false) { this.ellipse(x, y, radius, radius, 0, start, end, ccw); }
     arcTo(x, y, nextX, nextY, radius) {
-        if (!this.current) { this.moveTo(x, y); return; }
-        let [ax, ay] = [this.current[0] - x, this.current[1] - y];
+        if (!this.hasPoint) { this.moveTo(x, y); return; }
+        let ax = this.x - x, ay = this.y - y;
         let [bx, by] = [nextX - x, nextY - y];
         const a = Math.hypot(ax, ay), b = Math.hypot(bx, by);
         if (!a || !b || radius <= 0) { this.lineTo(x, y); return; }
@@ -109,6 +148,15 @@ class Path2D {
         if (rx < 0 || ry < 0 || ![x, y, rx, ry, rotation, start, end].every(Number.isFinite)) return;
         const turn = 2 * Math.PI;
         let swing = end - start;
+        if (!ccw && rotation === 0 && start === 0 && swing >= turn) {
+            const u = rx * 0.5522847498307936, v = ry * 0.5522847498307936;
+            this.lineTo(x + rx, y);
+            this.bezierCurveTo(x + rx, y + v, x + u, y + ry, x, y + ry);
+            this.bezierCurveTo(x - u, y + ry, x - rx, y + v, x - rx, y);
+            this.bezierCurveTo(x - rx, y - v, x - u, y - ry, x, y - ry);
+            this.bezierCurveTo(x + u, y - ry, x + rx, y - v, x + rx, y);
+            return;
+        }
         if (ccw) swing = swing <= -turn ? -turn : -(((-swing % turn) + turn) % turn);
         else swing = swing >= turn ? turn : ((swing % turn) + turn) % turn;
         const c = Math.cos(rotation), s = Math.sin(rotation);
@@ -127,26 +175,25 @@ class Path2D {
         }
     }
     addPath(path, matrix = new DOMMatrix()) {
-        const copy = path === this ? path.commands.slice() : path.commands;
-        const lengths = [2, 2, 4, 6, 0];
-        for (let i = 0; i < copy.length;) {
-            const code = copy[i++];
-            const command = [code];
-            for (let j = 0; j < lengths[code]; j += 2) {
-                const p = matrix.transformPoint(new DOMPoint(copy[i++], copy[i++]));
-                command.push(p.x, p.y);
+        if (!path.hasPoint) return;
+        const { a, b, c, d, e, f } = matrix;
+        const commands = path.commands, count = path.length;
+        const offset = this.reserve(count);
+        const coordinates = [2, 2, 4, 6, 0];
+        for (let i = 0; i < count;) {
+            const code = commands[i];
+            this.commands[offset + i++] = code;
+            for (let j = 0; j < coordinates[code]; j += 2, i += 2) {
+                const x = commands[i], y = commands[i + 1];
+                this.point(offset + i, a * x + c * y + e, b * x + d * y + f);
             }
-            this.record(...command);
         }
-        this.hasPoint ||= path.hasPoint;
-        if (path.current) {
-            const current = matrix.transformPoint(new DOMPoint(...path.current));
-            this.current = [current.x, current.y];
-        }
-        if (path.first) {
-            const first = matrix.transformPoint(new DOMPoint(...path.first));
-            this.first = [first.x, first.y];
-        }
+        const { x, y, firstX, firstY } = path;
+        this.hasPoint = true;
+        this.x = a * x + c * y + e;
+        this.y = b * x + d * y + f;
+        this.firstX = a * firstX + c * firstY + e;
+        this.firstY = b * firstX + d * firstY + f;
     }
 }
 
@@ -155,6 +202,8 @@ class CanvasGradient {
     addColorStop(offset, color) {
         this.stops.push([offset, color]);
         this.stops.sort((a, b) => a[0] - b[0]);
+        this.native = undefined;
+        this.used = false;
     }
 }
 
@@ -202,7 +251,7 @@ class CanvasContext {
     ellipse(...args) { if (this.rendering) this.path.ellipse(...args); }
     translate(x, y) { this.matrix = this.matrix.translate(x, y); }
     scale(x, y) { this.matrix = this.matrix.scale(x, y); }
-    rotate(angle) { this.matrix = this.matrix.rotate(angle * 180 / Math.PI); }
+    rotate(angle) { this.matrix = this.matrix.rotateRadians(angle); }
     transform(...values) { this.matrix = this.matrix.multiply(new DOMMatrix(values)); }
     setTransform(...values) { this.matrix = values.length === 1 ? values[0] : new DOMMatrix(values); }
     resetTransform() { this.matrix = new DOMMatrix(); }
@@ -239,7 +288,7 @@ class CanvasContext {
         this.paint(5, path instanceof Path2D ? path : this.path, typeof path === "string" ? path : rule);
     }
     paint(operation, path, rule = "nonzero", style = operation === 1 ? this.strokeStyle : this.fillStyle) {
-        if (!this.rendering || !path?.commands.length) return;
+        if (!this.rendering || !path?.length) return;
         if (operation !== 5) {
             const { a, b, c, d } = this.matrix;
             const padding = operation === 1
@@ -251,8 +300,9 @@ class CanvasContext {
         const operator = this.globalCompositeOperation === "destination-out" ? 2 : 0;
         const winding = rule === "evenodd" ? 1 : 0;
         const packed = path.retained ?? path.buffer();
+        const matrix = this.matrix.nativeValues();
+        if (operation === 5) { __drawing(5, packed, matrix, 0, 1, winding); return; }
         const fill = nativePaint(style);
-        const matrix = this.matrix.values;
         if (operation === 1) {
             const join = this.lineJoin === "round" ? 1 : this.lineJoin === "bevel" ? 2 : 0;
             const cap = this.lineCap === "round" ? 1 : this.lineCap === "square" ? 2 : 0;
@@ -282,7 +332,7 @@ class CanvasContext {
         if (!width || !height) return;
         const right = x + width, bottom = y + height;
         if (!this.isVisible(Math.min(x, right), Math.min(y, bottom), Math.max(x, right), Math.max(y, bottom))) return;
-        __drawing(10, x, y, width, height, this.matrix.values, nativePaint(color), this.globalAlpha,
+        __drawing(10, x, y, width, height, this.matrix.nativeValues(), nativePaint(color), this.globalAlpha,
             this.globalCompositeOperation === "destination-out" ? 2 : 0);
     }
     setLineDash(values) { this.dashes = values.length % 2 ? [...values, ...values] : [...values]; }
@@ -293,7 +343,7 @@ class CanvasContext {
     strokeText(text, x, y) { this.drawText(8, text, x, y, this.strokeStyle); }
     drawText(operation, text, x, y, style) {
         if (this.rendering) __drawing(operation, String(text), x, y, this.fontSize(), this.textAlign,
-            this.textBaseline, this.matrix.values, nativePaint(style), this.globalAlpha, this.lineWidth);
+            this.textBaseline, this.matrix.nativeValues(), nativePaint(style), this.globalAlpha, this.lineWidth);
     }
     fontSize() { return Number(this.font.match(/([\d.]+)px/)?.[1] || 10); }
     measureText(text) {
@@ -306,6 +356,12 @@ class CanvasContext {
 
 const paintCache = new Map();
 function nativePaint(style) {
+    if (style instanceof CanvasGradient) {
+        if (style.native) return style.native;
+        if (style.used) return (style.native = __drawing(13, style)) || style;
+        style.used = true;
+        return style;
+    }
     if (typeof style !== "string") return style;
     const cached = paintCache.get(style);
     if (cached !== undefined) return cached;

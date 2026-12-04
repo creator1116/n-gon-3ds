@@ -69,7 +69,7 @@ function drawVisibleTerrain() {
                 max.y < terrainBounds.top || min.y > terrainBounds.bottom) continue;
             addPolygon(terrainPath, wall.vertices);
         }
-        if (terrainPath.commands.length) terrainPath.retained = __drawing(12, terrainPath.buffer()) || null;
+        if (terrainPath.length) terrainPath.retained = __drawing(12, terrainPath.buffer()) || null;
         terrainSource = source;
     }
     ctx.fillStyle = color.map;

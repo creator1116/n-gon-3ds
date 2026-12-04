@@ -6,6 +6,16 @@
 
 typedef struct { double x, y; } Point;
 enum { MAX_NATIVE_VERTICES = 96 };
+enum { POLYGON_SLOTS = 256, POLYGON_POINTS = 3072 };
+
+typedef struct { const Point *points; uint32_t length; } Polygon;
+typedef struct { JSValue array; Polygon polygon; } CachedPolygon;
+
+static Point polygon_points[POLYGON_POINTS];
+static CachedPolygon polygons[POLYGON_SLOTS];
+static uint16_t polygon_slots[POLYGON_SLOTS];
+static unsigned polygon_count, point_count;
+static bool polygon_cache_enabled;
 
 static JSAtom x_atom, y_atom, min_atom, max_atom, length_atom, axis_atom, overlap_atom;
 
@@ -86,6 +96,54 @@ static Point read_at(JSContext *ctx, JSValueConst array, uint32_t index)
     Point point = read_point(ctx, object);
     JS_FreeValue(ctx, object);
     return point;
+}
+
+static void clear_polygon_cache(JSContext *ctx)
+{
+    for (unsigned i = 0; i < polygon_count; ++i) {
+        const unsigned slot = polygon_slots[i];
+        JS_FreeValue(ctx, polygons[slot].array);
+        polygons[slot].polygon.points = NULL;
+    }
+    polygon_count = 0;
+    point_count = 0;
+}
+
+static JSValue cache_polygons(JSContext *ctx, JSValueConst self, int argc, JSValueConst *args)
+{
+    (void)self;
+    clear_polygon_cache(ctx);
+    polygon_cache_enabled = argc && JS_ToBool(ctx, args[0]) > 0;
+    return JS_UNDEFINED;
+}
+
+static Polygon read_polygon(JSContext *ctx, JSValueConst array, Point *scratch)
+{
+    CachedPolygon *entry = NULL;
+    unsigned slot = 0;
+    if (polygon_cache_enabled && JS_IsObject(array)) {
+        void *key = JS_VALUE_GET_PTR(array);
+        uintptr_t address = (uintptr_t)key;
+        slot = ((address >> 4) ^ (address >> 12)) & (POLYGON_SLOTS - 1);
+        for (unsigned i = 0; i < POLYGON_SLOTS; ++i) {
+            CachedPolygon *candidate = &polygons[slot];
+            if (!candidate->polygon.points) { entry = candidate; break; }
+            if (JS_VALUE_GET_PTR(candidate->array) == key) return candidate->polygon;
+            slot = (slot + 1) & (POLYGON_SLOTS - 1);
+        }
+    }
+    uint32_t length = count_values(ctx, array);
+    if (!length || length > MAX_NATIVE_VERTICES) return (Polygon){NULL, length};
+    Point *points = scratch;
+    if (entry && length <= POLYGON_POINTS - point_count) {
+        points = &polygon_points[point_count];
+        point_count += length;
+        polygon_slots[polygon_count++] = slot;
+        entry->array = JS_DupValue(ctx, array);
+        entry->polygon = (Polygon){points, length};
+    }
+    for (uint32_t i = 0; i < length; ++i) points[i] = read_at(ctx, array, i);
+    return (Polygon){points, length};
 }
 
 static Point rotate(Point point, double cosine, double sine)
@@ -190,21 +248,18 @@ static JSValue overlap_axes(JSContext *ctx, JSValueConst self, int argc, JSValue
 {
     (void)self;
     if (argc < 4) return JS_ThrowTypeError(ctx, "missing Matter.js collision parameters");
-    const uint32_t count_a = count_values(ctx, args[1]);
-    const uint32_t count_b = count_values(ctx, args[2]);
-    const uint32_t count_axes = count_values(ctx, args[3]);
-    if (count_a == 0 || count_b == 0 || count_a > MAX_NATIVE_VERTICES || count_b > MAX_NATIVE_VERTICES)
-        return JS_FALSE;
-    Point a[MAX_NATIVE_VERTICES], b[MAX_NATIVE_VERTICES];
-    for (uint32_t i = 0; i < count_a; ++i) a[i] = read_at(ctx, args[1], i);
-    for (uint32_t i = 0; i < count_b; ++i) b[i] = read_at(ctx, args[2], i);
+    Point scratch_a[MAX_NATIVE_VERTICES], scratch_b[MAX_NATIVE_VERTICES], scratch_axes[MAX_NATIVE_VERTICES];
+    Polygon a = read_polygon(ctx, args[1], scratch_a);
+    Polygon b = read_polygon(ctx, args[2], scratch_b);
+    if (!a.points || !b.points) return JS_FALSE;
+    Polygon axes = read_polygon(ctx, args[3], scratch_axes);
     uint32_t best_axis = 0;
     double best_overlap = DBL_MAX;
-    for (uint32_t i = 0; i < count_axes; ++i) {
-        Point axis = read_at(ctx, args[3], i);
+    for (uint32_t i = 0; i < axes.length; ++i) {
+        Point axis = axes.points ? axes.points[i] : read_at(ctx, args[3], i);
         double a_min, a_max, b_min, b_max;
-        project(a, count_a, axis, &a_min, &a_max);
-        project(b, count_b, axis, &b_min, &b_max);
+        project(a.points, a.length, axis, &a_min, &a_max);
+        project(b.points, b.length, axis, &b_min, &b_max);
         double ab = a_max - b_min, ba = b_max - a_min;
         double overlap = ab < ba ? ab : ba;
         if (overlap < best_overlap) {
@@ -231,6 +286,59 @@ static bool solver_flag(JSContext *ctx, JSValueConst object, enum SolverField fi
     JSValue value = JS_GetProperty(ctx, object, solver_atoms[field]);
     bool result = JS_ToBool(ctx, value) > 0;
     JS_FreeValue(ctx, value);
+    return result;
+}
+
+static bool body_overlaps(JSContext *ctx, JSValueConst body, Point target_min, Point target_max)
+{
+    JSValue bounds = JS_GetProperty(ctx, body, solver_atoms[BOUNDS]);
+    JSValue min = JS_GetProperty(ctx, bounds, min_atom);
+    JSValue max = JS_GetProperty(ctx, bounds, max_atom);
+    bool overlaps = read_number(ctx, min, x_atom) <= target_max.x &&
+        read_number(ctx, max, x_atom) >= target_min.x &&
+        read_number(ctx, max, y_atom) >= target_min.y &&
+        read_number(ctx, min, y_atom) <= target_max.y;
+    JS_FreeValue(ctx, min);
+    JS_FreeValue(ctx, max);
+    JS_FreeValue(ctx, bounds);
+    return overlaps;
+}
+
+static JSValue any_in_bounds(JSContext *ctx, JSValueConst self, int argc, JSValueConst *args)
+{
+    (void)self;
+    if (argc < 5) return JS_ThrowTypeError(ctx, "missing Matter.js query bounds");
+    Point min = {number(ctx, args[1]), number(ctx, args[2])};
+    Point max = {number(ctx, args[3]), number(ctx, args[4])};
+    const uint32_t count = count_values(ctx, args[0]);
+    for (uint32_t i = 0; i < count; ++i) {
+        JSValue body = JS_GetPropertyUint32(ctx, args[0], i);
+        bool overlaps = body_overlaps(ctx, body, min, max);
+        JS_FreeValue(ctx, body);
+        if (overlaps) return JS_TRUE;
+    }
+    return JS_FALSE;
+}
+
+static JSValue query_region(JSContext *ctx, JSValueConst self, int argc, JSValueConst *args)
+{
+    (void)self;
+    if (argc < 2) return JS_ThrowTypeError(ctx, "missing Matter.js region bounds");
+    JSValue low = JS_GetProperty(ctx, args[1], min_atom);
+    JSValue high = JS_GetProperty(ctx, args[1], max_atom);
+    Point min = read_point(ctx, low), max = read_point(ctx, high);
+    JS_FreeValue(ctx, low);
+    JS_FreeValue(ctx, high);
+    bool outside = argc > 2 && JS_ToBool(ctx, args[2]) > 0;
+    JSValue result = JS_NewArray(ctx);
+    if (JS_IsException(result)) return result;
+    const uint32_t count = count_values(ctx, args[0]);
+    uint32_t matches = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        JSValue body = JS_GetPropertyUint32(ctx, args[0], i);
+        if (body_overlaps(ctx, body, min, max) != outside) JS_SetPropertyUint32(ctx, result, matches++, body);
+        else JS_FreeValue(ctx, body);
+    }
     return result;
 }
 
@@ -570,13 +678,18 @@ void physics_install(JSContext *ctx, JSValueConst global)
     JS_SetPropertyStr(ctx, global, "__moveMatterShape", JS_NewCFunction(ctx, move_shape, "__moveMatterShape", 10));
     JS_SetPropertyStr(ctx, global, "__updateMatterBounds", JS_NewCFunction(ctx, bounds_only, "__updateMatterBounds", 3));
     JS_SetPropertyStr(ctx, global, "__overlapMatterAxes", JS_NewCFunction(ctx, overlap_axes, "__overlapMatterAxes", 4));
+    JS_SetPropertyStr(ctx, global, "__cacheMatterPolygons", JS_NewCFunction(ctx, cache_polygons, "__cacheMatterPolygons", 1));
     JS_SetPropertyStr(ctx, global, "__solveMatterVelocity", JS_NewCFunction(ctx, solve_velocity, "__solveMatterVelocity", 6));
     JS_SetPropertyStr(ctx, global, "__solveMatterPosition", JS_NewCFunction(ctx, solve_position, "__solveMatterPosition", 4));
     JS_SetPropertyStr(ctx, global, "__detectMatterPairs", JS_NewCFunction(ctx, broadphase, "__detectMatterPairs", 1));
+    JS_SetPropertyStr(ctx, global, "__anyMatterBounds", JS_NewCFunction(ctx, any_in_bounds, "__anyMatterBounds", 5));
+    JS_SetPropertyStr(ctx, global, "__queryMatterRegion", JS_NewCFunction(ctx, query_region, "__queryMatterRegion", 3));
 }
 
 void physics_destroy(JSContext *ctx)
 {
+    clear_polygon_cache(ctx);
+    polygon_cache_enabled = false;
     JS_FreeAtom(ctx, x_atom);
     JS_FreeAtom(ctx, y_atom);
     JS_FreeAtom(ctx, min_atom);

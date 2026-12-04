@@ -14,6 +14,7 @@ static bool top_dirty;
 static bool hud_dirty;
 static unsigned save_depth;
 static JSClassID path_class;
+static JSClassID paint_class;
 
 bool renderer_init(const char *font_path)
 {
@@ -138,17 +139,8 @@ static plutovg_color_t color(JSContext *ctx, JSValueConst value)
     return result;
 }
 
-static void set_paint(JSContext *ctx, JSValueConst paint)
+static plutovg_paint_t *gradient_paint(JSContext *ctx, JSValueConst paint)
 {
-    if (JS_IsString(paint) || JS_IsNumber(paint)) {
-        plutovg_color_t rgba = color(ctx, paint);
-        plutovg_canvas_set_color(canvas, &rgba);
-        return;
-    }
-    if (!JS_IsObject(paint)) {
-        plutovg_canvas_set_rgb(canvas, 0, 0, 0);
-        return;
-    }
     JSValue kind = JS_GetPropertyStr(ctx, paint, "type");
     JSValue points = JS_GetPropertyStr(ctx, paint, "points");
     JSValue entries = JS_GetPropertyStr(ctx, paint, "stops");
@@ -164,26 +156,64 @@ static void set_paint(JSContext *ctx, JSValueConst paint)
     }
     float xy[6];
     for (unsigned i = 0; i < 6; ++i) xy[i] = number_at(ctx, points, i);
-    if (!count) plutovg_canvas_set_rgba(canvas, 0, 0, 0, 0);
+    plutovg_paint_t *gradient;
+    if (!count) gradient = plutovg_paint_create_rgba(0, 0, 0, 0);
     else if (number(ctx, kind) == 0) {
-        plutovg_canvas_set_linear_gradient(canvas, xy[0], xy[1], xy[2], xy[3],
+        gradient = plutovg_paint_create_linear_gradient(xy[0], xy[1], xy[2], xy[3],
             PLUTOVG_SPREAD_METHOD_PAD, stops, count, NULL);
     } else {
-        plutovg_canvas_set_radial_gradient(canvas, xy[3], xy[4], xy[5], xy[0], xy[1], xy[2],
+        gradient = plutovg_paint_create_radial_gradient(xy[3], xy[4], xy[5], xy[0], xy[1], xy[2],
             PLUTOVG_SPREAD_METHOD_PAD, stops, count, NULL);
     }
     JS_FreeValue(ctx, entries);
     JS_FreeValue(ctx, points);
     JS_FreeValue(ctx, kind);
+    return gradient;
 }
 
-static void set_matrix(JSContext *ctx, JSValueConst array)
+static void set_paint(JSContext *ctx, JSValueConst paint)
+{
+    if (JS_IsString(paint) || JS_IsNumber(paint)) {
+        plutovg_color_t rgba = color(ctx, paint);
+        plutovg_canvas_set_color(canvas, &rgba);
+        return;
+    }
+    if (!JS_IsObject(paint)) {
+        plutovg_canvas_set_rgb(canvas, 0, 0, 0);
+        return;
+    }
+    plutovg_paint_t *retained = paint_class ? JS_GetOpaque(paint, paint_class) : NULL;
+    if (retained) plutovg_canvas_set_paint(canvas, retained);
+    else {
+        plutovg_paint_t *temporary = gradient_paint(ctx, paint);
+        plutovg_canvas_set_paint(canvas, temporary);
+        plutovg_paint_destroy(temporary);
+    }
+}
+
+static bool set_matrix(JSContext *ctx, JSValueConst array)
 {
     float values[6];
-    for (unsigned i = 0; i < 6; ++i) values[i] = number_at(ctx, array, i);
+    if (JS_IsArray(array)) {
+        for (unsigned i = 0; i < 6; ++i) values[i] = number_at(ctx, array, i);
+    } else {
+        size_t offset, bytes, element_size, size;
+        JSValue buffer = JS_GetTypedArrayBuffer(ctx, array, &offset, &bytes, &element_size);
+        if (JS_IsException(buffer)) return false;
+        const uint8_t *data = JS_GetArrayBuffer(ctx, &size, buffer);
+        bool valid = data && offset <= size && bytes <= size - offset &&
+            element_size == sizeof(double) && bytes >= 6 * sizeof(double);
+        if (valid) {
+            const double *packed = (const double *)(data + offset);
+            for (unsigned i = 0; i < 6; ++i) values[i] = isfinite(packed[i]) ? (float)packed[i] : 0;
+        }
+        JS_FreeValue(ctx, buffer);
+        if (!valid) { JS_ThrowTypeError(ctx, "invalid drawing matrix"); return false; }
+    }
     plutovg_matrix_t matrix;
     plutovg_matrix_init(&matrix, -values[1], values[0], -values[3], values[2], GAME_HEIGHT - values[5], values[4]);
     plutovg_canvas_set_matrix(canvas, &matrix);
+    return true;
 }
 
 static bool load_path(JSContext *ctx, JSValueConst array, plutovg_path_t *output)
@@ -243,6 +273,29 @@ static JSValue retain_path(JSContext *ctx, JSValueConst commands)
     return result;
 }
 
+static void free_retained_paint(JSRuntime *rt, JSValue value)
+{
+    (void)rt;
+    plutovg_paint_t *paint = JS_GetOpaque(value, paint_class);
+    if (paint) plutovg_paint_destroy(paint);
+}
+
+static JSValue retain_paint(JSContext *ctx, JSValueConst style)
+{
+    JSRuntime *rt = JS_GetRuntime(ctx);
+    if (!paint_class) JS_NewClassID(rt, &paint_class);
+    if (!JS_IsRegisteredClass(rt, paint_class)) {
+        const JSClassDef definition = {.class_name = "RetainedCanvasPaint", .finalizer = free_retained_paint};
+        if (JS_NewClass(rt, paint_class, &definition) < 0) return JS_ThrowOutOfMemory(ctx);
+    }
+    plutovg_paint_t *paint = gradient_paint(ctx, style);
+    if (!paint) return JS_ThrowOutOfMemory(ctx);
+    JSValue result = JS_NewObjectClass(ctx, paint_class);
+    if (JS_IsException(result)) plutovg_paint_destroy(paint);
+    else JS_SetOpaque(result, paint);
+    return result;
+}
+
 static void stroke_style(JSContext *ctx, JSValueConst *args, unsigned options)
 {
     unsigned join = (options >> 2) & 3u, cap = (options >> 4) & 3u;
@@ -272,7 +325,7 @@ static JSValue draw_text(JSContext *ctx, int op, JSValueConst *args)
         if (string_is(ctx, args[5], "end") || string_is(ctx, args[5], "right")) x -= width;
         if (string_is(ctx, args[6], "middle")) y += size * 0.35f;
         if (string_is(ctx, args[6], "top")) y += size * 0.8f;
-        set_matrix(ctx, args[7]);
+        if (!set_matrix(ctx, args[7])) { JS_FreeCString(ctx, text); return JS_EXCEPTION; }
         set_paint(ctx, args[8]);
         plutovg_canvas_set_opacity(canvas, number(ctx, args[9]));
         plutovg_canvas_set_operator(canvas, PLUTOVG_OPERATOR_SRC_OVER);
@@ -297,7 +350,7 @@ JSValue renderer_draw(JSContext *ctx, JSValueConst this_value, int argc, JSValue
         plutovg_path_t *path = path_class ? JS_GetOpaque(args[1], path_class) : NULL;
         if (!path && !load_path(ctx, args[1], plutovg_canvas_get_path(canvas))) return JS_EXCEPTION;
         unsigned options = (unsigned)number(ctx, args[5]);
-        set_matrix(ctx, args[2]);
+        if (!set_matrix(ctx, args[2])) return JS_EXCEPTION;
         plutovg_canvas_set_fill_rule(canvas, (options & 1)
             ? PLUTOVG_FILL_RULE_EVEN_ODD : PLUTOVG_FILL_RULE_NON_ZERO);
         if (op == 5) {
@@ -343,7 +396,7 @@ JSValue renderer_draw(JSContext *ctx, JSValueConst this_value, int argc, JSValue
         return draw_text(ctx, op, args);
     case 10:
         if (argc < 9) return JS_ThrowTypeError(ctx, "invalid rectangle arguments");
-        set_matrix(ctx, args[5]);
+        if (!set_matrix(ctx, args[5])) return JS_EXCEPTION;
         set_paint(ctx, args[6]);
         plutovg_canvas_set_opacity(canvas, number(ctx, args[7]));
         plutovg_canvas_set_operator(canvas, number(ctx, args[8]) == 2
@@ -362,6 +415,9 @@ JSValue renderer_draw(JSContext *ctx, JSValueConst this_value, int argc, JSValue
     case 12:
         if (argc < 2) return JS_ThrowTypeError(ctx, "missing path commands");
         return retain_path(ctx, args[1]);
+    case 13:
+        if (argc < 2) return JS_ThrowTypeError(ctx, "missing gradient");
+        return retain_paint(ctx, args[1]);
     }
     return JS_UNDEFINED;
 }

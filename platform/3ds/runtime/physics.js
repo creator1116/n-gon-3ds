@@ -9,10 +9,20 @@ function installNativePhysics() {
     };
     Matter.Bounds.update = __updateMatterBounds;
     installNativeSolvers();
+    installNativeQueries();
     const originalDetector = Matter.Detector.collisions;
+    const bundledCollision = Matter.Collision.collides;
     Matter.Detector.collisions = detector => {
         const candidates = __detectMatterPairs(detector.bodies);
         if (!candidates) return originalDetector(detector);
+        // The bundled detector never moves vertices while testing this list.
+        const immutable = Matter.Collision.collides === bundledCollision;
+        if (immutable) __cacheMatterPolygons(true);
+        try { return resolveMatterCandidates(detector, candidates); }
+        finally { if (immutable) __cacheMatterPolygons(false); }
+    };
+
+    function resolveMatterCandidates(detector, candidates) {
         const collisions = [];
         for (let i = 0; i < candidates.length; i += 2) {
             const a = candidates[i], b = candidates[i + 1];
@@ -32,7 +42,7 @@ function installNativePhysics() {
             }
         }
         return collisions;
-    };
+    }
 
     Matter.Body.update = function(body, delta, timeScale, correction) {
         const timeSquared = Math.pow(delta * timeScale * body.timeScale, 2);
@@ -71,6 +81,43 @@ function installNativePhysics() {
             }
         }
     };
+}
+
+function installNativeQueries() {
+    const { Query, Common } = Matter;
+    const ray = Query.ray;
+    const rayAny = Query.rayAny;
+    Query.region = __queryMatterRegion;
+
+    function couldHit(bodies, start, end, width) {
+        if (start.x === end.x && start.y === end.y) return true;
+        const radius = Math.abs(width || 1e-100) / 2;
+        const magnitude = Math.max(1, Math.abs(start.x), Math.abs(start.y), Math.abs(end.x), Math.abs(end.y), radius);
+        if (!Number.isFinite(magnitude)) return true;
+        // Outward slack accounts for the original rectangle's rotated corners.
+        const padding = radius + magnitude * 1e-12;
+        return __anyMatterBounds(bodies, Math.min(start.x, end.x) - padding, Math.min(start.y, end.y) - padding,
+            Math.max(start.x, end.x) + padding, Math.max(start.y, end.y) + padding);
+    }
+
+    function consumeRayBody() {
+        // An unused ray rectangle would still claim an ID and a paint color.
+        Common.nextId();
+        Common.random();
+    }
+
+    Query.ray = function(bodies, start, end, width) {
+        if (couldHit(bodies, start, end, width)) return ray(bodies, start, end, width);
+        consumeRayBody();
+        return [];
+    };
+    if (rayAny) {
+        Query.rayAny = function(bodies, start, end, width) {
+            if (couldHit(bodies, start, end, width)) return rayAny(bodies, start, end, width);
+            consumeRayBody();
+            return false;
+        };
+    }
 }
 
 function installNativeSolvers() {
