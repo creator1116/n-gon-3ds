@@ -646,25 +646,28 @@ const b = {
         }
     },
     bulletDraw() {
-        const drawing = ctx.rendering !== false;
-        const view = drawing ? ctx.worldViewport?.() : null;
-        if (drawing) ctx.beginPath();
         for (let i = 0, len = bullet.length; i < len; i++) {
             const shot = bullet[i];
             if (shot.isFollowingNeedle) shot.followPlayer();
-            if (!drawing) continue;
-            if (view && shot.bounds) {
-                const { min, max } = shot.bounds;
-                if (max.x < view.left || min.x > view.right || max.y < view.top || min.y > view.bottom) continue;
-            }
-            const vertices = shot.vertices;
-            ctx.moveTo(vertices[0].x, vertices[0].y);
-            for (let j = 1; j < vertices.length; j += 1) {
-                ctx.lineTo(vertices[j].x, vertices[j].y);
-            }
-            ctx.lineTo(vertices[0].x, vertices[0].y);
         }
-        if (!drawing) return;
+        if (ctx.rendering === false) return;
+        const view = ctx.worldViewport?.();
+        ctx.beginPath();
+        if (!ctx.packBodyPolygons?.(bullet, view)) {
+            for (let i = 0, len = bullet.length; i < len; i++) {
+                const shot = bullet[i];
+                if (view && shot.bounds) {
+                    const { min, max } = shot.bounds;
+                    if (max.x < view.left || min.x > view.right || max.y < view.top || min.y > view.bottom) continue;
+                }
+                const vertices = shot.vertices;
+                ctx.moveTo(vertices[0].x, vertices[0].y);
+                for (let j = 1; j < vertices.length; j += 1) {
+                    ctx.lineTo(vertices[j].x, vertices[j].y);
+                }
+                ctx.lineTo(vertices[0].x, vertices[0].y);
+            }
+        }
         ctx.fillStyle = color.bullet;
         ctx.fill();
         for (let i = 0, len = body.length; i < len; i++) {

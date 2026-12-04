@@ -16,8 +16,8 @@ static unsigned save_depth;
 static JSClassID path_class;
 static JSClassID paint_class;
 
-enum { NORMAL_RASTER = 0, FAST_RASTER, RASTER_COUNT };
-static const int raster_numerators[RASTER_COUNT] = {4, 3};
+enum { NORMAL_RASTER = 0, FAST_RASTER, HALF_RASTER, RASTER_COUNT };
+static const int raster_numerators[RASTER_COUNT] = {8, 6, 5};
 static plutovg_surface_t *raster_surfaces[RASTER_COUNT];
 static plutovg_canvas_t *raster_canvases[RASTER_COUNT];
 static unsigned active_raster, requested_raster;
@@ -29,8 +29,8 @@ static void select_raster(unsigned index)
     active_raster = index;
     surface = raster_surfaces[index];
     canvas = raster_canvases[index];
-    raster_height = GAME_HEIGHT * raster_numerators[index] / 5;
-    raster_scale = raster_numerators[index] / 5.0f;
+    raster_height = GAME_HEIGHT * raster_numerators[index] / 10;
+    raster_scale = raster_numerators[index] / 10.0f;
 }
 
 bool renderer_init(const char *font_path)
@@ -38,7 +38,7 @@ bool renderer_init(const char *font_path)
     // Both LCDs store columns from bottom to top, so the surfaces are rotated.
     for (unsigned i = 0; i < RASTER_COUNT; ++i) {
         const int scale = raster_numerators[i];
-        raster_surfaces[i] = plutovg_surface_create(GAME_HEIGHT * scale / 5, GAME_WIDTH * scale / 5);
+        raster_surfaces[i] = plutovg_surface_create(GAME_HEIGHT * scale / 10, GAME_WIDTH * scale / 10);
         if (!raster_surfaces[i]) return false;
         raster_canvases[i] = plutovg_canvas_create(raster_surfaces[i]);
         if (!raster_canvases[i]) return false;
@@ -82,18 +82,22 @@ bool renderer_copy_to_screen(uint16_t *framebuffer)
 {
     if (!top_dirty) return false;
     const uint32_t *pixels = (const uint32_t *)plutovg_surface_get_data(surface);
-    const bool fast = active_raster == FAST_RASTER;
     const int numerator = raster_numerators[active_raster];
     int previous = -1;
     for (int column = 0; column < GAME_WIDTH; ++column) {
         // Convert each source pixel once and copy repeated columns together.
-        const int source = (numerator * column + numerator / 2) / 5;
+        const int source = (numerator * column + numerator / 2) / 10;
         if (source == previous) {
             memcpy(framebuffer, framebuffer - GAME_HEIGHT, GAME_HEIGHT * sizeof(*framebuffer));
         } else {
             const uint32_t *input = pixels + source * raster_height;
             uint16_t *output = framebuffer;
-            if (fast) {
+            if (active_raster == HALF_RASTER) {
+                for (int row = 0; row < raster_height; ++row) {
+                    output[0] = output[1] = rgb565(*input++);
+                    output += 2;
+                }
+            } else if (active_raster == FAST_RASTER) {
                 for (int row = 0; row < raster_height; row += 3) {
                     output[0] = output[1] = rgb565(input[0]);
                     output[2] = rgb565(input[1]);
@@ -481,10 +485,14 @@ JSValue renderer_draw(JSContext *ctx, JSValueConst this_value, int argc, JSValue
     case 13:
         if (argc < 2) return JS_ThrowTypeError(ctx, "missing gradient");
         return retain_paint(ctx, args[1]);
-    case 14:
+    case 14: {
         if (argc < 2) return JS_ThrowTypeError(ctx, "missing raster budget");
-        requested_raster = JS_ToBool(ctx, args[1]) ? FAST_RASTER : NORMAL_RASTER;
+        int32_t index;
+        if (JS_ToInt32(ctx, &index, args[1])) return JS_EXCEPTION;
+        if (index < 0 || index >= RASTER_COUNT) return JS_ThrowRangeError(ctx, "invalid raster budget");
+        requested_raster = (unsigned)index;
         break;
+    }
     }
     return JS_UNDEFINED;
 }

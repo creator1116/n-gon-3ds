@@ -6,7 +6,7 @@
 
 typedef struct { double x, y; } Point;
 enum { MAX_NATIVE_VERTICES = 96 };
-enum { POLYGON_SLOTS = 256, POLYGON_POINTS = 3072 };
+enum { POLYGON_SLOTS = 512, POLYGON_POINTS = 6144 };
 
 typedef struct { const Point *points; uint32_t length; } Polygon;
 typedef struct { JSValue array; Polygon polygon; } CachedPolygon;
@@ -26,7 +26,7 @@ enum SolverField {
     FRICTION, STATIC_FRICTION, RESTITUTION, BOUNDS, POSITION_IMPULSE, TOTAL_CONTACTS, PENETRATION, SLOP,
     TIME_SCALE, AIR_FRICTION, FORCE, MASS, TORQUE, INERTIA, SPEED, ANGULAR_SPEED, PARTS, VERTICES, AXES,
     COLLISION_FILTER, CATEGORY, MASK, GROUP, INDEX, BODY_A, BODY_B, POINT_A, POINT_B, ANGLE_A, ANGLE_B,
-    LENGTH, STIFFNESS, DAMPING, ANGULAR_STIFFNESS, CONSTRAINT_IMPULSE, FIELD_COUNT
+    LENGTH, STIFFNESS, DAMPING, ANGULAR_STIFFNESS, CONSTRAINT_IMPULSE, ID, FIELD_COUNT
 };
 
 static JSAtom solver_atoms[FIELD_COUNT];
@@ -37,7 +37,7 @@ static const char *solver_names[FIELD_COUNT] = {
     "friction", "frictionStatic", "restitution", "bounds", "positionImpulse", "totalContacts", "penetration", "slop",
     "timeScale", "frictionAir", "force", "mass", "torque", "inertia", "speed", "angularSpeed", "parts", "vertices", "axes",
     "collisionFilter", "category", "mask", "group", "index", "bodyA", "bodyB", "pointA", "pointB", "angleA", "angleB",
-    "length", "stiffness", "damping", "angularStiffness", "constraintImpulse",
+    "length", "stiffness", "damping", "angularStiffness", "constraintImpulse", "id",
 };
 
 typedef struct {
@@ -252,6 +252,26 @@ static void project(const Point *points, uint32_t count, Point axis, double *min
     *maximum = max;
 }
 
+typedef struct { uint32_t axis; double depth; } AxisOverlap;
+
+static AxisOverlap polygon_overlap(JSContext *ctx, Polygon a, Polygon b, Polygon axes, JSValueConst axis_values)
+{
+    AxisOverlap best = {0, DBL_MAX};
+    for (uint32_t i = 0; i < axes.length; ++i) {
+        Point axis = axes.points ? axes.points[i] : read_at(ctx, axis_values, i);
+        double a_min, a_max, b_min, b_max;
+        project(a.points, a.length, axis, &a_min, &a_max);
+        project(b.points, b.length, axis, &b_min, &b_max);
+        double ab = a_max - b_min, ba = b_max - a_min;
+        double overlap = ab < ba ? ab : ba;
+        if (overlap < best.depth) {
+            best = (AxisOverlap){i, overlap};
+            if (overlap <= 0) break;
+        }
+    }
+    return best;
+}
+
 static JSValue overlap_axes(JSContext *ctx, JSValueConst self, int argc, JSValueConst *args)
 {
     (void)self;
@@ -261,24 +281,23 @@ static JSValue overlap_axes(JSContext *ctx, JSValueConst self, int argc, JSValue
     Polygon b = read_polygon(ctx, args[2], scratch_b);
     if (!a.points || !b.points) return JS_FALSE;
     Polygon axes = read_polygon(ctx, args[3], scratch_axes);
-    uint32_t best_axis = 0;
-    double best_overlap = DBL_MAX;
-    for (uint32_t i = 0; i < axes.length; ++i) {
-        Point axis = axes.points ? axes.points[i] : read_at(ctx, args[3], i);
-        double a_min, a_max, b_min, b_max;
-        project(a.points, a.length, axis, &a_min, &a_max);
-        project(b.points, b.length, axis, &b_min, &b_max);
-        double ab = a_max - b_min, ba = b_max - a_min;
-        double overlap = ab < ba ? ab : ba;
-        if (overlap < best_overlap) {
-            best_axis = i;
-            best_overlap = overlap;
-            if (overlap <= 0) break;
-        }
-    }
-    JS_SetProperty(ctx, args[0], axis_atom, JS_GetPropertyUint32(ctx, args[3], best_axis));
-    JS_SetProperty(ctx, args[0], overlap_atom, JS_NewFloat64(ctx, best_overlap));
+    const AxisOverlap best = polygon_overlap(ctx, a, b, axes, args[3]);
+    JS_SetProperty(ctx, args[0], axis_atom, JS_GetPropertyUint32(ctx, args[3], best.axis));
+    JS_SetProperty(ctx, args[0], overlap_atom, JS_NewFloat64(ctx, best.depth));
     return JS_TRUE;
+}
+
+static bool polygon_contains(Polygon polygon, Point point)
+{
+    if (!polygon.length) return true;
+    Point previous = polygon.points[polygon.length - 1];
+    for (uint32_t i = 0; i < polygon.length; ++i) {
+        Point next = polygon.points[i];
+        if ((point.x - previous.x) * (next.y - previous.y) +
+            (point.y - previous.y) * (previous.x - next.x) > 0) return false;
+        previous = next;
+    }
+    return true;
 }
 
 static JSValue contains_point(JSContext *ctx, JSValueConst self, int argc, JSValueConst *args)
@@ -289,15 +308,7 @@ static JSValue contains_point(JSContext *ctx, JSValueConst self, int argc, JSVal
     Polygon polygon = read_polygon(ctx, args[0], scratch);
     if (!polygon.length) return JS_TRUE;
     if (!polygon.points) return JS_UNDEFINED;
-    Point point = read_point(ctx, args[1]);
-    Point previous = polygon.points[polygon.length - 1];
-    for (uint32_t i = 0; i < polygon.length; ++i) {
-        Point next = polygon.points[i];
-        if ((point.x - previous.x) * (next.y - previous.y) +
-            (point.y - previous.y) * (previous.x - next.x) > 0) return JS_FALSE;
-        previous = next;
-    }
-    return JS_TRUE;
+    return JS_NewBool(ctx, polygon_contains(polygon, read_point(ctx, args[1])));
 }
 
 static Point solver_point(JSContext *ctx, JSValueConst object, enum SolverField field)
@@ -316,19 +327,9 @@ static bool solver_flag(JSContext *ctx, JSValueConst object, enum SolverField fi
     return result;
 }
 
-static JSValue find_supports(JSContext *ctx, JSValueConst self, int argc, JSValueConst *args)
+static bool support_indices(JSContext *ctx, JSValueConst vertices, Polygon polygon, Point origin,
+    Point normal, uint32_t indices[2])
 {
-    (void)self;
-    if (argc < 5) return JS_ThrowTypeError(ctx, "missing Matter.js support parameters");
-    JSValue vertices = JS_GetProperty(ctx, args[1], solver_atoms[VERTICES]);
-    Point scratch[MAX_NATIVE_VERTICES];
-    Polygon polygon = read_polygon(ctx, vertices, scratch);
-    if (!polygon.points) { JS_FreeValue(ctx, vertices); return JS_FALSE; }
-    Point origin = solver_point(ctx, args[0], POSITION);
-    Point normal = read_point(ctx, args[2]);
-    const double direction = number(ctx, args[3]);
-    normal.x *= direction;
-    normal.y *= direction;
     double best_distance = DBL_MAX;
     uint32_t nearest = 0;
     for (uint32_t i = 0; i < polygon.length; ++i) {
@@ -336,23 +337,127 @@ static JSValue find_supports(JSContext *ctx, JSValueConst self, int argc, JSValu
         double distance = dot(normal, (Point){origin.x - vertex.x, origin.y - vertex.y});
         if (distance < best_distance) { best_distance = distance; nearest = i; }
     }
-    if (best_distance == DBL_MAX) { JS_FreeValue(ctx, vertices); return JS_FALSE; }
+    if (best_distance == DBL_MAX) return false;
     JSValue best = JS_GetPropertyUint32(ctx, vertices, nearest);
     const double index = read_number(ctx, best, solver_atoms[INDEX]);
-    if (!(index >= 0 && index < polygon.length && floor(index) == index)) {
-        JS_FreeValue(ctx, best);
-        JS_FreeValue(ctx, vertices);
-        return JS_FALSE;
-    }
+    JS_FreeValue(ctx, best);
+    if (!(index >= 0 && index < polygon.length && floor(index) == index)) return false;
     const uint32_t before = ((uint32_t)index + polygon.length - 1) % polygon.length;
     const uint32_t after = ((uint32_t)index + 1) % polygon.length;
     Point a = polygon.points[before], b = polygon.points[after];
     double distance_a = dot(normal, (Point){origin.x - a.x, origin.y - a.y});
     double distance_b = dot(normal, (Point){origin.x - b.x, origin.y - b.y});
-    JS_SetPropertyUint32(ctx, args[4], 0, best);
-    JS_SetPropertyUint32(ctx, args[4], 1, JS_GetPropertyUint32(ctx, vertices, distance_b < distance_a ? after : before));
+    indices[0] = nearest;
+    indices[1] = distance_b < distance_a ? after : before;
+    return true;
+}
+
+static JSValue find_supports(JSContext *ctx, JSValueConst self, int argc, JSValueConst *args)
+{
+    (void)self;
+    if (argc < 5) return JS_ThrowTypeError(ctx, "missing Matter.js support parameters");
+    JSValue vertices = JS_GetProperty(ctx, args[1], solver_atoms[VERTICES]);
+    Point scratch[MAX_NATIVE_VERTICES];
+    Polygon polygon = read_polygon(ctx, vertices, scratch);
+    Point normal = read_point(ctx, args[2]);
+    const double direction = number(ctx, args[3]);
+    normal.x *= direction;
+    normal.y *= direction;
+    uint32_t indices[2];
+    const bool found = polygon.points && support_indices(ctx, vertices, polygon,
+        solver_point(ctx, args[0], POSITION), normal, indices);
+    if (found) {
+        JS_SetPropertyUint32(ctx, args[4], 0, JS_GetPropertyUint32(ctx, vertices, indices[0]));
+        JS_SetPropertyUint32(ctx, args[4], 1, JS_GetPropertyUint32(ctx, vertices, indices[1]));
+    }
     JS_FreeValue(ctx, vertices);
-    return JS_TRUE;
+    return JS_NewBool(ctx, found);
+}
+
+typedef struct {
+    JSValue vertices;
+    Polygon polygon, axes;
+    Point vertex_storage[MAX_NATIVE_VERTICES], axis_storage[MAX_NATIVE_VERTICES];
+} ContactShape;
+
+static void read_contact_shape(JSContext *ctx, JSValueConst body, ContactShape *shape)
+{
+    shape->vertices = JS_GetProperty(ctx, body, solver_atoms[VERTICES]);
+    JSValue axes = JS_GetProperty(ctx, body, solver_atoms[AXES]);
+    shape->polygon = read_polygon(ctx, shape->vertices, shape->vertex_storage);
+    shape->axes = read_polygon(ctx, axes, shape->axis_storage);
+    JS_FreeValue(ctx, axes);
+}
+
+static JSValue contact_manifold(JSContext *ctx, JSValueConst a, JSValueConst b, ContactShape *shape_a,
+    ContactShape *shape_b, JSValueConst result)
+{
+    if (!shape_a->polygon.points || !shape_b->polygon.points ||
+        !shape_a->axes.points || !shape_b->axes.points) return JS_UNDEFINED;
+    const AxisOverlap first = polygon_overlap(ctx, shape_a->polygon, shape_b->polygon, shape_a->axes, JS_UNDEFINED);
+    if (first.depth <= 0) return JS_FALSE;
+    const AxisOverlap second = polygon_overlap(ctx, shape_b->polygon, shape_a->polygon, shape_b->axes, JS_UNDEFINED);
+    if (second.depth <= 0) return JS_FALSE;
+    if (first.depth == DBL_MAX || second.depth == DBL_MAX) return JS_UNDEFINED;
+    const bool first_axis = first.depth < second.depth;
+    Point normal = first_axis ? shape_a->axes.points[first.axis] : shape_b->axes.points[second.axis];
+    Point pos_a = solver_point(ctx, a, POSITION), pos_b = solver_point(ctx, b, POSITION);
+    const bool swap = !(read_number(ctx, a, solver_atoms[ID]) < read_number(ctx, b, solver_atoms[ID]));
+    if (swap) {
+        ContactShape *shape = shape_a;
+        shape_a = shape_b;
+        shape_b = shape;
+        Point pos = pos_a;
+        pos_a = pos_b;
+        pos_b = pos;
+    }
+    if (!(dot(normal, (Point){pos_b.x - pos_a.x, pos_b.y - pos_a.y}) < 0)) {
+        normal.x = -normal.x;
+        normal.y = -normal.y;
+    }
+    uint32_t indices[2];
+    JSValue supports[2];
+    unsigned count = 0;
+    if (!support_indices(ctx, shape_b->vertices, shape_b->polygon, pos_a, normal, indices)) return JS_UNDEFINED;
+    for (unsigned i = 0; i < 2; ++i) {
+        if (polygon_contains(shape_a->polygon, shape_b->polygon.points[indices[i]])) {
+            supports[count++] = JS_GetPropertyUint32(ctx, shape_b->vertices, indices[i]);
+        }
+    }
+    if (count < 2) {
+        if (!support_indices(ctx, shape_a->vertices, shape_a->polygon, pos_b,
+            (Point){-normal.x, -normal.y}, indices)) {
+            if (count) JS_FreeValue(ctx, supports[0]);
+            return JS_UNDEFINED;
+        }
+        for (unsigned i = 0; i < 2 && count < 2; ++i) {
+            if (polygon_contains(shape_b->polygon, shape_a->polygon.points[indices[i]])) {
+                supports[count++] = JS_GetPropertyUint32(ctx, shape_a->vertices, indices[i]);
+            }
+        }
+        // Matter reuses the support array. Its fallback after the second
+        // search therefore takes the first vertex on body A.
+        if (!count) supports[count++] = JS_GetPropertyUint32(ctx, shape_a->vertices, indices[0]);
+    }
+    JS_SetPropertyUint32(ctx, result, 0, JS_NewFloat64(ctx, first_axis ? first.depth : second.depth));
+    JS_SetPropertyUint32(ctx, result, 1, JS_NewFloat64(ctx, normal.x));
+    JS_SetPropertyUint32(ctx, result, 2, JS_NewFloat64(ctx, normal.y));
+    JS_SetPropertyUint32(ctx, result, 3, JS_NewBool(ctx, swap));
+    for (unsigned i = 0; i < count; ++i) JS_SetPropertyUint32(ctx, result, 4 + i, supports[i]);
+    return JS_NewInt32(ctx, count);
+}
+
+static JSValue collision_contact(JSContext *ctx, JSValueConst self, int argc, JSValueConst *args)
+{
+    (void)self;
+    if (argc < 3) return JS_UNDEFINED;
+    ContactShape a, b;
+    read_contact_shape(ctx, args[0], &a);
+    read_contact_shape(ctx, args[1], &b);
+    JSValue result = contact_manifold(ctx, args[0], args[1], &a, &b, args[2]);
+    JS_FreeValue(ctx, a.vertices);
+    JS_FreeValue(ctx, b.vertices);
+    return result;
 }
 
 static void write_number(JSContext *ctx, JSValueConst body, enum SolverField field, double value)
@@ -613,6 +718,84 @@ static JSValue any_in_bounds(JSContext *ctx, JSValueConst self, int argc, JSValu
         if (overlaps) return JS_TRUE;
     }
     return JS_FALSE;
+}
+
+static JSValue pack_body_polygons(JSContext *ctx, JSValueConst self, int argc, JSValueConst *args)
+{
+    (void)self;
+    if (argc < 2) return JS_UNDEFINED;
+    size_t offset, bytes, element_size, size;
+    JSValue buffer = JS_GetTypedArrayBuffer(ctx, args[1], &offset, &bytes, &element_size);
+    if (JS_IsException(buffer)) return buffer;
+    uint8_t *data = JS_GetArrayBuffer(ctx, &size, buffer);
+    if (!data || element_size != sizeof(double) || offset > size || bytes > size - offset ||
+        bytes < 6 * sizeof(double)) {
+        JS_FreeValue(ctx, buffer);
+        return JS_UNDEFINED;
+    }
+    double *commands = (double *)(data + offset);
+    const size_t capacity = bytes / sizeof(double) - 6;
+    const bool clip = argc >= 6;
+    Point low = {0, 0}, high = {0, 0};
+    if (clip) {
+        low = (Point){number(ctx, args[2]), number(ctx, args[3])};
+        high = (Point){number(ctx, args[4]), number(ctx, args[5])};
+    }
+    Point minimum = {INFINITY, INFINITY}, maximum = {-INFINITY, -INFINITY}, first = {0, 0};
+    Point scratch[MAX_NATIVE_VERTICES];
+    size_t used = 0;
+    const uint32_t count = count_values(ctx, args[0]);
+    for (uint32_t i = 0; i < count; ++i) {
+        JSValue body = JS_GetPropertyUint32(ctx, args[0], i);
+        if (clip) {
+            JSValue bounds = JS_GetProperty(ctx, body, solver_atoms[BOUNDS]);
+            if (JS_IsObject(bounds)) {
+                JSValue min = JS_GetProperty(ctx, bounds, min_atom);
+                JSValue max = JS_GetProperty(ctx, bounds, max_atom);
+                bool outside = read_number(ctx, max, x_atom) < low.x || read_number(ctx, min, x_atom) > high.x ||
+                    read_number(ctx, max, y_atom) < low.y || read_number(ctx, min, y_atom) > high.y;
+                JS_FreeValue(ctx, min);
+                JS_FreeValue(ctx, max);
+                JS_FreeValue(ctx, bounds);
+                if (outside) {
+                    JS_FreeValue(ctx, body);
+                    continue;
+                }
+            } else {
+                JS_FreeValue(ctx, bounds);
+            }
+        }
+        JSValue vertices = JS_GetProperty(ctx, body, solver_atoms[VERTICES]);
+        Polygon polygon = read_polygon(ctx, vertices, scratch);
+        JS_FreeValue(ctx, vertices);
+        JS_FreeValue(ctx, body);
+        if (!polygon.points || 3 * (polygon.length + 1) > capacity - used) {
+            JS_FreeValue(ctx, buffer);
+            return JS_UNDEFINED;
+        }
+        first = polygon.points[0];
+        for (uint32_t j = 0; j < polygon.length; ++j) {
+            const Point p = polygon.points[j];
+            commands[used++] = j == 0 ? 0 : 1;
+            commands[used++] = p.x;
+            commands[used++] = p.y;
+            if (p.x < minimum.x) minimum.x = p.x;
+            if (p.x > maximum.x) maximum.x = p.x;
+            if (p.y < minimum.y) minimum.y = p.y;
+            if (p.y > maximum.y) maximum.y = p.y;
+        }
+        commands[used++] = 1;
+        commands[used++] = first.x;
+        commands[used++] = first.y;
+    }
+    commands[capacity] = minimum.x;
+    commands[capacity + 1] = minimum.y;
+    commands[capacity + 2] = maximum.x;
+    commands[capacity + 3] = maximum.y;
+    commands[capacity + 4] = first.x;
+    commands[capacity + 5] = first.y;
+    JS_FreeValue(ctx, buffer);
+    return JS_NewUint32(ctx, used);
 }
 
 typedef struct {
@@ -1233,12 +1416,14 @@ void physics_install(JSContext *ctx, JSValueConst global)
     JS_SetPropertyStr(ctx, global, "__overlapMatterAxes", JS_NewCFunction(ctx, overlap_axes, "__overlapMatterAxes", 4));
     JS_SetPropertyStr(ctx, global, "__containsMatterPoint", JS_NewCFunction(ctx, contains_point, "__containsMatterPoint", 2));
     JS_SetPropertyStr(ctx, global, "__findMatterSupports", JS_NewCFunction(ctx, find_supports, "__findMatterSupports", 5));
+    JS_SetPropertyStr(ctx, global, "__matterContact", JS_NewCFunction(ctx, collision_contact, "__matterContact", 3));
     JS_SetPropertyStr(ctx, global, "__cacheMatterPolygons", JS_NewCFunction(ctx, cache_polygons, "__cacheMatterPolygons", 1));
     JS_SetPropertyStr(ctx, global, "__solveMatterVelocity", JS_NewCFunction(ctx, solve_velocity, "__solveMatterVelocity", 7));
     JS_SetPropertyStr(ctx, global, "__solveMatterPosition", JS_NewCFunction(ctx, solve_position, "__solveMatterPosition", 4));
     JS_SetPropertyStr(ctx, global, "__finishMatterPositions", JS_NewCFunction(ctx, finish_positions, "__finishMatterPositions", 2));
     JS_SetPropertyStr(ctx, global, "__detectMatterPairs", JS_NewCFunction(ctx, broadphase, "__detectMatterPairs", 2));
     JS_SetPropertyStr(ctx, global, "__anyMatterBounds", JS_NewCFunction(ctx, any_in_bounds, "__anyMatterBounds", 5));
+    JS_SetPropertyStr(ctx, global, "__packBodyPolygons", JS_NewCFunction(ctx, pack_body_polygons, "__packBodyPolygons", 6));
     JS_SetPropertyStr(ctx, global, "__anyMatterRay", JS_NewCFunction(ctx, ray_any, "__anyMatterRay", 4));
     JS_SetPropertyStr(ctx, global, "__queryMatterRegion", JS_NewCFunction(ctx, query_region, "__queryMatterRegion", 3));
 }

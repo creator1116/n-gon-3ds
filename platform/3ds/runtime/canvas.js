@@ -274,6 +274,26 @@ class CanvasContext {
         if (!Number.isFinite(x + y + rx + ry)) return null;
         return { left: x - rx, right: x + rx, top: y - ry, bottom: y + ry };
     }
+    packBodyPolygons(bodies, view) {
+        if (typeof __packBodyPolygons !== "function" || !bodies.length || this.path.length) return false;
+        const path = this.path;
+        const capacity = bodies.length * 48 + 6;
+        if (path.commands.length < capacity) path.commands = new Float64Array(Math.max(capacity, path.commands.length * 2));
+        const commands = path.commands;
+        const used = view ? __packBodyPolygons(bodies, commands, view.left, view.top, view.right, view.bottom)
+            : __packBodyPolygons(bodies, commands);
+        if (used === undefined) return false;
+        const metadata = commands.length - 6;
+        path.length = used;
+        path.hasPoint = used > 0;
+        path.left = commands[metadata];
+        path.top = commands[metadata + 1];
+        path.right = commands[metadata + 2];
+        path.bottom = commands[metadata + 3];
+        path.x = path.firstX = commands[metadata + 4];
+        path.y = path.firstY = commands[metadata + 5];
+        return true;
+    }
     fill(path, rule) {
         this.paint(0, path instanceof Path2D ? path : this.path, typeof path === "string" ? path : rule);
     }

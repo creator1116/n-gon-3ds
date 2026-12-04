@@ -21,7 +21,7 @@ let timingStart;
 let timingSteps = 0;
 let timingFrames = 0;
 let timingLabel = "60 TPS / 30 FPS target";
-let fastRaster = false;
+let rasterTier = 0;
 let averageFrameWork = 0;
 let rasterChangeSince;
 
@@ -108,6 +108,13 @@ function drawVisibleMobs() {
         ctx.fillStyle = enemy.fill;
         ctx.fill();
         if (enemy.stroke !== "transparent") {
+            // Keep colored, translucent, and boss outlines, which can convey
+            // gameplay state. Drop default opaque outlines under load.
+            if (rasterTier > 0 && enemy.stroke === "#000" && !enemy.isBoss &&
+                ctx.globalAlpha === 1 && ctx.globalCompositeOperation === "source-over") {
+                const fill = nativePaint(enemy.fill);
+                if (typeof fill === "number" && (fill & 255) === 255) continue;
+            }
             ctx.strokeStyle = enemy.stroke;
             ctx.stroke();
         }
@@ -194,24 +201,26 @@ function updateRasterBudget(started, running) {
     if (!running) {
         averageFrameWork = 0;
         rasterChangeSince = undefined;
-        if (fastRaster) {
-            fastRaster = false;
-            __drawing(14, false);
+        if (rasterTier > 0) {
+            rasterTier = 0;
+            __drawing(14, rasterTier);
         }
         return;
     }
     const work = __clock() - started;
     averageFrameWork += (Math.min(work, 50) - averageFrameWork) / 8;
-    const shouldChange = fastRaster ? averageFrameWork < 11.5 : averageFrameWork > 14.5;
-    if (!shouldChange) {
+    const increase = rasterTier < 2 && averageFrameWork > (rasterTier === 0 ? 14.5 : 17.5);
+    const decrease = rasterTier > 0 && averageFrameWork < (rasterTier === 2 ? 12 : 11.5);
+    if (!increase && !decrease) {
         rasterChangeSince = undefined;
         return;
     }
     rasterChangeSince ??= started;
-    if (started - rasterChangeSince >= (fastRaster ? 1800 : 150)) {
-        fastRaster = !fastRaster;
+    const delay = decrease ? 1800 : rasterTier === 0 ? 150 : 300;
+    if (started - rasterChangeSince >= delay) {
+        rasterTier += increase ? 1 : -1;
         rasterChangeSince = undefined;
-        __drawing(14, fastRaster);
+        __drawing(14, rasterTier);
     }
 }
 
