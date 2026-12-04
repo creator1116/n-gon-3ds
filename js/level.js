@@ -17236,7 +17236,7 @@ const level = {
 
             level.customTopLayer = () => {
                 ctx.fillStyle = "rgba(0,0,0,0.15)"; //shadows and lights
-                ctx.fill(lightingPath);
+                if (!ctx.simplifyEffects) ctx.fill(lightingPath);
             };
 
             level.setPosToSpawn(25, -55); //normal spawn

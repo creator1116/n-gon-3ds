@@ -28,7 +28,8 @@ enum SolverField {
     TIME_SCALE, AIR_FRICTION, FORCE, MASS, TORQUE, INERTIA, SPEED, ANGULAR_SPEED, PARTS, VERTICES, AXES,
     COLLISION_FILTER, CATEGORY, MASK, GROUP, INDEX, BODY_A, BODY_B, POINT_A, POINT_B, ANGLE_A, ANGLE_B,
     LENGTH, STIFFNESS, DAMPING, ANGULAR_STIFFNESS, CONSTRAINT_IMPULSE, ID,
-    TIME_UPDATED, DEPTH, PAIR, SUPPORTS, CONTACT_TABLE, VERTEX_BODY, FIELD_COUNT
+    TIME_UPDATED, DEPTH, PAIR, SUPPORTS, CONTACT_TABLE, VERTEX_BODY, NOT_HOLDABLE,
+    ACCELERATION, MOB_GRAVITY, FIELD_COUNT
 };
 
 static JSAtom solver_atoms[FIELD_COUNT];
@@ -40,7 +41,8 @@ static const char *solver_names[FIELD_COUNT] = {
     "timeScale", "frictionAir", "force", "mass", "torque", "inertia", "speed", "angularSpeed", "parts", "vertices", "axes",
     "collisionFilter", "category", "mask", "group", "index", "bodyA", "bodyB", "pointA", "pointB", "angleA", "angleB",
     "length", "stiffness", "damping", "angularStiffness", "constraintImpulse", "id",
-    "timeUpdated", "depth", "pair", "supports", "contacts", "body",
+    "timeUpdated", "depth", "pair", "supports", "contacts", "body", "isNotHoldable",
+    "accelMag", "g",
 };
 
 typedef struct {
@@ -76,6 +78,8 @@ static double number(JSContext *ctx, JSValueConst value)
 
 static double read_number(JSContext *ctx, JSValueConst object, JSAtom atom)
 {
+    double fast;
+    if (ngon_quickjs_read_number(object, atom, &fast)) return fast;
     JSValue value = JS_GetProperty(ctx, object, atom);
     double result = number(ctx, value);
     JS_FreeValue(ctx, value);
@@ -319,6 +323,8 @@ static JSValue contains_point(JSContext *ctx, JSValueConst self, int argc, JSVal
 
 static Point solver_point(JSContext *ctx, JSValueConst object, enum SolverField field)
 {
+    Point fast;
+    if (ngon_quickjs_read_point_field(object, solver_atoms[field], x_atom, y_atom, &fast.x, &fast.y)) return fast;
     JSValue value = JS_GetProperty(ctx, object, solver_atoms[field]);
     Point point = read_point(ctx, value);
     JS_FreeValue(ctx, value);
@@ -327,6 +333,8 @@ static Point solver_point(JSContext *ctx, JSValueConst object, enum SolverField 
 
 static bool solver_flag(JSContext *ctx, JSValueConst object, enum SolverField field)
 {
+    bool fast;
+    if (ngon_quickjs_read_flag(object, solver_atoms[field], &fast)) return fast;
     JSValue value = JS_GetProperty(ctx, object, solver_atoms[field]);
     bool result = JS_ToBool(ctx, value) > 0;
     JS_FreeValue(ctx, value);
@@ -555,6 +563,7 @@ static JSValue update_pair(JSContext *ctx, JSValueConst self, int argc, JSValueC
 
 static void write_number(JSContext *ctx, JSValueConst body, enum SolverField field, double value)
 {
+    if (ngon_quickjs_write_number(body, solver_atoms[field], value)) return;
     JS_SetProperty(ctx, body, solver_atoms[field], JS_NewFloat64(ctx, value));
 }
 
@@ -663,6 +672,77 @@ static JSValue clear_forces(JSContext *ctx, JSValueConst self, int argc, JSValue
         JS_FreeValue(ctx, body);
     }
     return JS_UNDEFINED;
+}
+
+static JSValue explosion_knockback(JSContext *ctx, JSValueConst self, int argc, JSValueConst *args)
+{
+    (void)self;
+    if (argc < 7) return JS_FALSE;
+    const Point center = {number(ctx, args[1]), number(ctx, args[2])};
+    const double radius = number(ctx, args[3]);
+    const double alert = number(ctx, args[4]);
+    if (!isfinite(center.x) || !isfinite(center.y) || !isfinite(alert) || !(radius >= 0 && radius <= alert)) {
+        return JS_FALSE;
+    }
+    const double damage_root = sqrt(number(ctx, args[5]));
+    const bool blocks = JS_ToBool(ctx, args[6]) > 0;
+    const double near_strength = blocks ? 0.022 : 0.013;
+    const double far_strength = blocks ? 0.011 : 0.007;
+    // Blocks are visited back to front in the original explosion routine.
+    const uint32_t count = count_values(ctx, args[0]);
+    for (uint32_t i = 0; i < count; ++i) {
+        JSValue body = JS_GetPropertyUint32(ctx, args[0], blocks ? count - i - 1 : i);
+        if (!blocks || (!solver_flag(ctx, body, NOT_HOLDABLE) && !solver_flag(ctx, body, STATIC))) {
+            const Point position = solver_point(ctx, body, POSITION);
+            const Point offset = {center.x - position.x, center.y - position.y};
+            if (fabs(offset.x) <= alert && fabs(offset.y) <= alert) {
+                const double distance = sqrt(offset.x * offset.x + offset.y * offset.y);
+                if (distance < alert) {
+                    const double scale = -damage_root * read_number(ctx, body, solver_atoms[MASS]) *
+                        (distance < radius ? near_strength : far_strength);
+                    const Point direction = distance == 0 ? (Point){0, 0}
+                        : (Point){offset.x / distance, offset.y / distance};
+                    JSValue force = JS_GetProperty(ctx, body, solver_atoms[FORCE]);
+                    const Point previous = read_point(ctx, force);
+                    write_point(ctx, force, (Point){previous.x + direction.x * scale, previous.y + direction.y * scale});
+                    JS_FreeValue(ctx, force);
+                }
+            }
+        }
+        JS_FreeValue(ctx, body);
+    }
+    return JS_TRUE;
+}
+
+static JSValue steer_mob(JSContext *ctx, JSValueConst self, int argc, JSValueConst *args)
+{
+    (void)self;
+    if (argc < 6) return JS_FALSE;
+    const Point offset = {number(ctx, args[1]), number(ctx, args[2])};
+    const bool repel = JS_ToBool(ctx, args[5]) > 0;
+    const double magnitude = repel ? 0 : hypot(offset.x, offset.y);
+    if (!repel && magnitude <= 1) return JS_TRUE;
+
+    double acceleration, mass, gravity;
+    if (!ngon_quickjs_read_number(args[0], solver_atoms[ACCELERATION], &acceleration) ||
+        !ngon_quickjs_read_number(args[0], solver_atoms[MASS], &mass) ||
+        (!repel && !ngon_quickjs_read_number(args[0], solver_atoms[MOB_GRAVITY], &gravity))) return JS_FALSE;
+
+    JSValue force = JS_GetProperty(ctx, args[0], solver_atoms[FORCE]);
+    const Point previous = read_point(ctx, force);
+    Point next;
+    if (repel) {
+        const double angle = atan2(offset.y, offset.x);
+        const double strength = 2 * (acceleration * mass);
+        next = (Point){previous.x - strength * cos(angle), previous.y - strength * sin(angle)};
+    } else {
+        const double strength = number(ctx, args[3]) * acceleration * mass / magnitude;
+        const double counter_gravity = gravity != 0 && !isnan(gravity) ? number(ctx, args[4]) * mass * gravity : 0;
+        next = (Point){previous.x + offset.x * strength, previous.y + (offset.y * strength - counter_gravity)};
+    }
+    write_point(ctx, force, next);
+    JS_FreeValue(ctx, force);
+    return JS_TRUE;
 }
 
 typedef struct {
@@ -1109,6 +1189,14 @@ static void warm_velocity(SolverPair *pair)
     }
 }
 
+static double clamp_tangent_impulse(double value, double limit)
+{
+    if (isfinite(value) && isfinite(limit) && limit > 0) {
+        return value < -limit ? -limit : value > limit ? limit : value;
+    }
+    return fmin(fmax(value, -limit), limit);
+}
+
 static void solve_pair(SolverPair *pair, double scale, double resting_normal, double resting_tangent)
 {
     SolverBody *a = pair->a, *b = pair->b;
@@ -1124,26 +1212,27 @@ static void solve_pair(SolverPair *pair, double scale, double resting_normal, do
         double normal_speed = dot(relative, pair->normal);
         double tangent_speed = dot(relative, pair->tangent);
         double separation = pair->separation + normal_speed;
-        double friction = (separation < 0 ? 0 : fmin(separation, 1)) * pair->friction_limit;
+        double friction = (separation < 0 ? 0 : separation < 1 ? separation : 1) * pair->friction_limit;
         double max_tangent = DBL_MAX;
         double tangent = tangent_speed;
         if (tangent_speed > friction || -tangent_speed > friction) {
             max_tangent = fabs(tangent_speed);
             tangent = pair->friction * (tangent_speed > 0 ? 1 : -1) * scale;
-            tangent = fmin(fmax(tangent, -max_tangent), max_tangent);
+            tangent = clamp_tangent_impulse(tangent, max_tangent);
         }
         double normal = (1 + pair->restitution) * normal_speed * contact->effective_mass;
         tangent *= contact->effective_mass;
         if (normal_speed * normal_speed > resting_normal && normal_speed < 0) contact->normal_impulse = 0;
         else {
             double previous = contact->normal_impulse;
-            contact->normal_impulse = fmin(previous + normal, 0);
+            const double total = previous + normal;
+            contact->normal_impulse = total < 0 ? total : total > 0 ? 0 : fmin(total, 0);
             normal = contact->normal_impulse - previous;
         }
         if (tangent_speed * tangent_speed > resting_tangent) contact->tangent_impulse = 0;
         else {
             double previous = contact->tangent_impulse;
-            contact->tangent_impulse = fmin(fmax(previous + tangent, -max_tangent), max_tangent);
+            contact->tangent_impulse = clamp_tangent_impulse(previous + tangent, max_tangent);
             tangent = contact->tangent_impulse - previous;
         }
         Point impulse = {pair->normal.x * normal + pair->tangent.x * tangent,
@@ -1545,6 +1634,8 @@ void physics_install(JSContext *ctx, JSValueConst global)
     JS_SetPropertyStr(ctx, global, "__detectMatterPairs", JS_NewCFunction(ctx, broadphase, "__detectMatterPairs", 2));
     JS_SetPropertyStr(ctx, global, "__anyMatterBounds", JS_NewCFunction(ctx, any_in_bounds, "__anyMatterBounds", 5));
     JS_SetPropertyStr(ctx, global, "__packBodyPolygons", JS_NewCFunction(ctx, pack_body_polygons, "__packBodyPolygons", 6));
+    JS_SetPropertyStr(ctx, global, "__applyExplosionKnockback", JS_NewCFunction(ctx, explosion_knockback, "__applyExplosionKnockback", 7));
+    JS_SetPropertyStr(ctx, global, "__steerMob", JS_NewCFunction(ctx, steer_mob, "__steerMob", 6));
     JS_SetPropertyStr(ctx, global, "__anyMatterRay", JS_NewCFunction(ctx, ray_any, "__anyMatterRay", 4));
     JS_SetPropertyStr(ctx, global, "__queryMatterRegion", JS_NewCFunction(ctx, query_region, "__queryMatterRegion", 3));
 }

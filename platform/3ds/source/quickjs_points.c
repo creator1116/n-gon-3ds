@@ -39,3 +39,45 @@ bool ngon_quickjs_write_point(JSValueConst object, JSAtom x, JSAtom y, double px
     fields[1].u.value = __JS_NewFloat64(py);
     return true;
 }
+
+static JSProperty *own_data_property(JSValueConst value, JSAtom field, bool writable)
+{
+    if (!JS_IsObject(value)) return NULL;
+    JSObject *object = JS_VALUE_GET_OBJ(value);
+    if (object->class_id != JS_CLASS_OBJECT) return NULL;
+    JSProperty *property;
+    const JSShapeProperty *shape = find_own_property(&property, object, field);
+    const unsigned mask = JS_PROP_TMASK | (writable ? JS_PROP_WRITABLE : 0);
+    const unsigned flags = writable ? JS_PROP_WRITABLE : JS_PROP_NORMAL;
+    return shape && (shape->flags & mask) == flags ? property : NULL;
+}
+
+bool ngon_quickjs_read_point_field(JSValueConst object, JSAtom field, JSAtom x, JSAtom y, double *px, double *py)
+{
+    const JSProperty *property = own_data_property(object, field, false);
+    return property && ngon_quickjs_read_point(property->u.value, x, y, px, py);
+}
+
+bool ngon_quickjs_read_number(JSValueConst object, JSAtom field, double *value)
+{
+    const JSProperty *property = own_data_property(object, field, false);
+    if (!property || !JS_IsNumber(property->u.value)) return false;
+    *value = point_number(property->u.value);
+    return true;
+}
+
+bool ngon_quickjs_write_number(JSValueConst object, JSAtom field, double value)
+{
+    JSProperty *property = own_data_property(object, field, true);
+    if (!property || !JS_IsNumber(property->u.value)) return false;
+    property->u.value = __JS_NewFloat64(value);
+    return true;
+}
+
+bool ngon_quickjs_read_flag(JSValueConst object, JSAtom field, bool *value)
+{
+    const JSProperty *property = own_data_property(object, field, false);
+    if (!property || !JS_IsBool(property->u.value)) return false;
+    *value = JS_VALUE_GET_BOOL(property->u.value);
+    return true;
+}

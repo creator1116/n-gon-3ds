@@ -827,8 +827,10 @@ const b = {
             let damageScaler = 1.5; // reduce dmg for each new target to limit total AOE damage
             for (let i = 0, len = mob.length; i < len; ++i) {
                 if (mob[i].alive && !mob[i].isShielded) {
-                    sub = Vector.sub(where, mob[i].position);
-                    dist = Vector.magnitude(sub) - mob[i].radius;
+                    const x = where.x - mob[i].position.x, y = where.y - mob[i].position.y;
+                    const reach = radius + mob[i].radius;
+                    if (Math.abs(x) > reach || Math.abs(y) > reach) continue;
+                    dist = Math.sqrt(x * x + y * y) - mob[i].radius;
                     if (dist < radius) {
                         let mobDmg = dmg //per mob, so a shield or wall doesn't change damage to the next mob
                         if (mob[i].shield) mobDmg *= 2.5 //balancing explosion dmg to shields
@@ -854,6 +856,7 @@ const b = {
                 y: where.y,
                 radius: alertRange,
                 color: "rgba(100,20,0,0.03)",
+                isExplosionAlert: true,
                 time: simulation.drawTime
             });
 
@@ -881,7 +884,10 @@ const b = {
             }
 
             //body knock backs
-            for (let i = body.length - 1; i > -1; i--) {
+            const nativeKnockback = typeof __applyExplosionKnockback === "function";
+            const blocksHandled = nativeKnockback && (isKnockbackOnly || !tech.isBlockExplode) &&
+                __applyExplosionKnockback(body, where.x, where.y, radius, alertRange, dmg, true);
+            for (let i = blocksHandled ? -1 : body.length - 1; i > -1; i--) {
                 if (!body[i].isNotHoldable && !body[i].isStatic) {
                     sub = Vector.sub(where, body[i].position);
                     dist = Vector.magnitude(sub);
@@ -919,7 +925,8 @@ const b = {
             }
 
             //power up knock backs
-            for (let i = 0, len = powerUp.length; i < len; ++i) {
+            const powerUpsHandled = nativeKnockback && __applyExplosionKnockback(powerUp, where.x, where.y, radius, alertRange, dmg, false);
+            for (let i = 0, len = powerUpsHandled ? 0 : powerUp.length; i < len; ++i) {
                 sub = Vector.sub(where, powerUp[i].position);
                 dist = Vector.magnitude(sub);
                 if (dist < radius) {
@@ -937,15 +944,19 @@ const b = {
             let damageScaler = 1.5; // reduce dmg for each new target to limit total AOE damage
             for (let i = 0, len = mob.length; i < len; ++i) {
                 if (mob[i].alive && !mob[i].isShielded) {
-                    sub = Vector.sub(where, mob[i].position);
-                    dist = Vector.magnitude(sub) - mob[i].radius;
+                    const x = where.x - mob[i].position.x, y = where.y - mob[i].position.y;
+                    const reach = Math.max(radius, alertRange) + mob[i].radius;
+                    if (Math.abs(x) > reach || Math.abs(y) > reach) continue;
+                    const magnitude = Math.sqrt(x * x + y * y);
+                    dist = magnitude - mob[i].radius;
+                    const direction = magnitude === 0 ? { x: 0, y: 0 } : { x: x / magnitude, y: y / magnitude };
                     if (dist < radius) {
                         let mobDmg = dmg //per mob, so a shield or wall doesn't change damage to the next mob
                         if (mob[i].shield) mobDmg *= 1.8 //balancing explosion dmg to shields
                         if (Matter.Query.rayAny(map, mob[i].position, where)) mobDmg *= 0.5 //reduce damage if a wall is in the way
                         if (!isKnockbackOnly) mob[i].damage(mobDmg * damageScaler);
                         mob[i].locatePlayer();
-                        knock = Vector.mult(Vector.normalise(sub), -Math.sqrt(mobDmg * damageScaler) * mob[i].mass * (mob[i].isBoss ? 0.003 : 0.01) * reducedKnock);
+                        knock = Vector.mult(direction, -Math.sqrt(mobDmg * damageScaler) * mob[i].mass * (mob[i].isBoss ? 0.003 : 0.01) * reducedKnock);
                         if (tech.isStun && !isKnockbackOnly) {
                             mobs.statusStun(mob[i], 30)
                         } else if (!mob[i].isInvulnerable) {
@@ -956,7 +967,7 @@ const b = {
                         damageScaler *= 0.87 //reduced damage for each additional explosion target
                     } else if (!mob[i].seePlayer.recall && dist < alertRange) {
                         mob[i].locatePlayer();
-                        knock = Vector.mult(Vector.normalise(sub), -Math.sqrt(dmg * damageScaler) * mob[i].mass * (mob[i].isBoss ? 0 : 0.006 * reducedKnock));
+                        knock = Vector.mult(direction, -Math.sqrt(dmg * damageScaler) * mob[i].mass * (mob[i].isBoss ? 0 : 0.006 * reducedKnock));
                         if (tech.isStun && !isKnockbackOnly) {
                             mobs.statusStun(mob[i], 30)
                         } else if (!mob[i].isInvulnerable) {

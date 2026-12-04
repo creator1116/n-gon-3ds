@@ -14,6 +14,7 @@ CTRU := $(DEVKITPRO)/libctru
 TOOLS := $(DEVKITPRO)/tools/bin
 
 ARCH := -march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft
+LTO := -flto=2
 CFLAGS := $(ARCH) -std=gnu11 -O2 -ffunction-sections -fdata-sections -MMD -MP
 CPPFLAGS := -D__3DS__ -I$(CTRU)/include -I$(QUICKJS) -I$(PLUTOVG)/include
 QJS_SRC := quickjs dtoa libregexp libunicode
@@ -40,10 +41,12 @@ $(FONT)/Abel-Regular.ttf $(FONT)/OFL.txt:
 	curl --fail --silent --show-error --location https://raw.githubusercontent.com/google/fonts/3b99d83d2625944fc0b8bd328d793fa819b92381/ofl/abel/$(@F) --output $@.tmp
 	mv $@.tmp $@
 
-$(HOST_OBJECTS): $(BUILD)/%.o: source/%.c | deps
+$(BUILD)/physics.o $(BUILD)/quickjs.o: CFLAGS += $(LTO)
+
+$(HOST_OBJECTS): $(BUILD)/%.o: source/%.c Makefile | deps
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Wall -Wextra -c $< -o $@
 
-$(BUILD)/quickjs.o: source/quickjs_points.c | deps
+$(BUILD)/quickjs.o: source/quickjs_points.c Makefile | deps
 	$(CC) $(CPPFLAGS) $(CFLAGS) -DNDEBUG -D__STDC_NO_ATOMICS__=1 -c $< -o $@
 
 $(addprefix $(BUILD)/,$(addsuffix .o,$(filter-out quickjs,$(QJS_SRC)))): $(BUILD)/%.o: | deps
@@ -64,7 +67,7 @@ $(addprefix $(BUILD)/,$(addsuffix .o,$(VG_SRC))): $(BUILD)/%.o: $(VG_PORT)/.read
 	$(CC) $(CPPFLAGS) $(CFLAGS) -DNDEBUG -DPLUTOVG_BUILD_STATIC -DPLUTOVG_DISABLE_FONT_FACE_CACHE_LOAD -c $(VG_PORT)/$*.c -o $@
 
 $(BUILD)/n-gon.elf: $(OBJECTS)
-	$(CC) $(ARCH) -specs=3dsx.specs -Wl,--gc-sections $^ -L$(CTRU)/lib -lctru -lm -o $@
+	$(CC) $(ARCH) -O2 $(LTO) -specs=3dsx.specs -Wl,--gc-sections $^ -L$(CTRU)/lib -lctru -lm -o $@
 
 $(ROMFS)/.ready: FORCE | deps
 	mkdir -p $(ROMFS)/licenses

@@ -53,6 +53,27 @@ evaluate("bootGame(html)");
 assert.equal(evaluate("localSettings.isAllowed"), true);
 evaluate("document.getElementById('seed').value = '1942'");
 assert.equal(evaluate(`(() => {
+    const previous = simulation.drawList;
+    const rendering = ctx.rendering;
+    const dilated = m.isTimeDilated;
+    const survivors = [{time: 1, color: "#f00"}, {time: 3, color: "#00f"}];
+    try {
+        ctx.rendering = false;
+        m.isTimeDilated = false;
+        simulation.drawList = [{time: 0}, survivors[0], {time: 0}, survivors[1]];
+        simulation.drawCircle();
+        const ordered = simulation.drawList.length === 2 &&
+            simulation.drawList[0] === survivors[0] && simulation.drawList[1] === survivors[1];
+        m.isTimeDilated = true;
+        simulation.drawCircle();
+        return ordered && simulation.drawList.length === 2 && survivors[0].time === 0 && survivors[1].time === 1;
+    } finally {
+        simulation.drawList = previous;
+        ctx.rendering = rendering;
+        m.isTimeDilated = dilated;
+    }
+})()`), true);
+assert.equal(evaluate(`(() => {
     const previousBullets = bullet;
     let followCalls = 0;
     try {

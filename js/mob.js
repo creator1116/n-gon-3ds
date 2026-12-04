@@ -734,6 +734,7 @@ const mobs = {
                 return !!this.idleLookTarget && this.idleLookUntil > simulation.cycle;
             },
             pushToward(sub, scale, antiGravity = 0) { //accelerate along sub at scale * accelMag, antiGravity cancels that fraction of the mob's own gravity
+                if (typeof __steerMob === "function" && __steerMob(this, sub.x, sub.y, scale, antiGravity, false)) return;
                 const mag = Math.hypot(sub.x, sub.y);
                 if (mag <= 1) return;
                 const f = scale * this.accelMag * this.mass / mag;
@@ -1505,9 +1506,11 @@ const mobs = {
             repulsion() {
                 //accelerate towards the player
                 if (this.seePlayer.recall && this.distanceToPlayer2() < this.repulsionRange) {
-                    // && dx * dx + dy * dy < 2000000) {
+                    const dx = this.seePlayer.position.x - this.position.x;
+                    const dy = this.seePlayer.position.y - this.position.y;
+                    if (typeof __steerMob === "function" && __steerMob(this, dx, dy, 0, 0, true)) return;
                     const forceMag = this.accelMag * this.mass;
-                    const angle = Math.atan2(this.seePlayer.position.y - this.position.y, this.seePlayer.position.x - this.position.x);
+                    const angle = Math.atan2(dy, dx);
                     this.force.x -= 2 * forceMag * Math.cos(angle);
                     this.force.y -= 2 * forceMag * Math.sin(angle); // - 0.0007 * this.mass; //antigravity
                 }

@@ -297,18 +297,31 @@ const simulation = {
     mobDmgColor: "rgba(255,0,0,0.7)", //color when a mob damages the player  // set by mass-energy tech
     playerDmgColor: "rgba(0,0,0,0.7)", //color when the player damages a mob
     drawCircle() {
-        //draws a circle for two cycles, used for showing damage mostly
-        let i = simulation.drawList.length;
-        while (i--) {
-            ctx.beginPath(); //draw circle
-            ctx.arc(simulation.drawList[i].x, simulation.drawList[i].y, simulation.drawList[i].radius, 0, 2 * Math.PI);
-            ctx.fillStyle = simulation.drawList[i].color;
-            ctx.fill();
-            if (simulation.drawList[i].time) {
-                simulation.drawList[i].time--;
-            } else {
-                if (!m.isTimeDilated) simulation.drawList.splice(i, 1); //remove when timer runs out
+        const circles = simulation.drawList;
+        const rendering = ctx.rendering !== false;
+        if (!rendering && circles.length) {
+            ctx.beginPath();
+            ctx.fillStyle = circles[0].color;
+        }
+        let remainingStart = circles.length;
+        for (let i = circles.length - 1; i >= 0; --i) {
+            const circle = circles[i];
+            if (rendering) {
+                ctx.beginPath();
+                ctx.fillStyle = circle.color;
+                if (!ctx.simplifyEffects || !circle.isExplosionAlert) {
+                    ctx.arc(circle.x, circle.y, circle.radius, 0, 2 * Math.PI);
+                    ctx.fill();
+                }
             }
+            const keep = circle.time || m.isTimeDilated;
+            if (circle.time) --circle.time;
+            if (keep && --remainingStart !== i) circles[remainingStart] = circle;
+        }
+        // Compact once, while preserving the back-to-front draw order.
+        if (remainingStart) {
+            circles.copyWithin(0, remainingStart);
+            circles.length -= remainingStart;
         }
     },
     circleFlare(dup, loops = 100) {

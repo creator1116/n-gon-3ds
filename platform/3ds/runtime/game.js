@@ -207,6 +207,7 @@ function updateRasterBudget(started, running) {
         rasterChangeSince = undefined;
         if (rasterTier > 0) {
             rasterTier = 0;
+            ctx.simplifyEffects = false;
             __drawing(14, rasterTier);
         }
         return;
@@ -224,6 +225,7 @@ function updateRasterBudget(started, running) {
     if (started - rasterChangeSince >= delay) {
         rasterTier += increase ? 1 : -1;
         rasterChangeSince = undefined;
+        ctx.simplifyEffects = rasterTier === rasterIncreaseThreshold.length;
         __drawing(14, rasterTier);
     }
 }
