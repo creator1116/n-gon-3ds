@@ -1,6 +1,6 @@
 # n-gon on New Nintendo 3DS XL
 
-This experimental homebrew port runs the existing n-gon JavaScript and Matter.js in QuickJS. The top screen shows the game at 400 × 240. The bottom screen shows the HUD and menus. The game scripts and runtime are packaged into the `.3dsx` so it can run offline.
+This experimental homebrew port runs the existing n-gon JavaScript and Matter.js in QuickJS. The game view is rendered at 320 × 192 and scaled to the 400 × 240 top screen. The bottom screen shows the HUD and menus at its native resolution. The game scripts and runtime are packaged into the `.3dsx` so it can run offline.
 
 Copy `n-gon.3dsx` to `/3ds/n-gon/n-gon.3dsx` on the SD card and open it from the Homebrew Launcher. The port stores saves in `/3ds/n-gon/save.json`.
 
@@ -34,7 +34,7 @@ The desktop smoke tests run with `node platform/3ds/smoke.mjs` and `node platfor
 
 Normal gameplay uses the original Matter.js step of 1/60 second. The top screen draws every second simulation tick for a 30 FPS target. The bottom screen displays the measured tick and presentation rates. A stalled frame can process up to three simulation ticks before returning to display and input.
 
-The port filters off-screen drawing, reuses packed paths and gradients, and uses flat fills for moving blocks. Both screens use RGB565. The runtime uploads a screen only when its pixels change. Native kernels accelerate body transforms, bounds updates, collision detection, and the position and velocity solvers while retaining the bundled Matter.js simulation. Ray queries skip temporary body construction when every object is outside the ray's bounds.
+The port filters off-screen drawing, reuses packed paths and gradients, and uses flat fills for moving blocks. Both screens use RGB565. The runtime uploads a screen only when its pixels change. Native kernels batch body integration, reject collision masks before generating contacts, and accelerate the position and velocity solvers while retaining the bundled Matter.js simulation. Ray queries skip temporary body construction when every object is outside the ray's bounds. Weapon HUD updates use indexed element IDs.
 
 ### Azahar
 

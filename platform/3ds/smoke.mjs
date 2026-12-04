@@ -30,6 +30,18 @@ assert.equal(evaluate(`(() => {
 })()`), "98,4,0,2,3,4");
 sandbox.html = readFileSync(new URL("index.html", root), "utf8");
 evaluate("bootGame(html)");
+assert.equal(evaluate(`(() => {
+    const tree = document.createElement("div");
+    tree.innerHTML = '<span id="0">first</span><span id="0">second</span>';
+    document.body.appendChild(tree);
+    const first = document.getElementById(0);
+    first.innerHTML = "ammo - 36";
+    const updated = document.getElementById("0").textContent;
+    first.remove();
+    const next = document.getElementById(0).textContent;
+    tree.remove();
+    return [updated, next, document.getElementById(0) === null].join(",");
+})()`), "ammo - 36,second,true");
 async function frame(held = 0, pressed = 0, moveX = 0) {
     time += 1000 / 60;
     evaluate(`gameFrame(${held}, ${pressed}, ${moveX}, 0, 0, 0)`);

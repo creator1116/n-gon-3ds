@@ -16,11 +16,14 @@ static unsigned save_depth;
 static JSClassID path_class;
 static JSClassID paint_class;
 
+enum { RASTER_WIDTH = GAME_WIDTH * 4 / 5, RASTER_HEIGHT = GAME_HEIGHT * 4 / 5 };
+static const float raster_scale = 4.0f / 5.0f;
+
 bool renderer_init(const char *font_path)
 {
-    // Both LCDs store columns from bottom to top. Rotating the canvas once
-    // lets presentation read and write both buffers in linear order.
-    surface = plutovg_surface_create(GAME_HEIGHT, GAME_WIDTH);
+    // The top display is rasterized at 80% scale to leave time for physics.
+    // Both LCDs store columns from bottom to top, so each surface is rotated.
+    surface = plutovg_surface_create(RASTER_HEIGHT, RASTER_WIDTH);
     if (!surface) return false;
     canvas = plutovg_canvas_create(surface);
     font = plutovg_font_face_load_from_file(font_path, 0);
@@ -43,19 +46,43 @@ void renderer_destroy(void)
     if (hud_surface) plutovg_surface_destroy(hud_surface);
 }
 
+static uint16_t rgb565(uint32_t rgba)
+{
+    return ((rgba >> 8) & 0xf800u) | ((rgba >> 5) & 0x07e0u) | ((rgba >> 3) & 0x001fu);
+}
+
 static void copy_rgb565(plutovg_surface_t *source, uint16_t *framebuffer, size_t pixel_count)
 {
     const uint32_t *pixels = (const uint32_t *)plutovg_surface_get_data(source);
-    for (size_t i = 0; i < pixel_count; ++i) {
-        uint32_t rgba = pixels[i];
-        framebuffer[i] = ((rgba >> 8) & 0xf800u) | ((rgba >> 5) & 0x07e0u) | ((rgba >> 3) & 0x001fu);
-    }
+    for (size_t i = 0; i < pixel_count; ++i) framebuffer[i] = rgb565(pixels[i]);
 }
 
 bool renderer_copy_to_screen(uint16_t *framebuffer)
 {
     if (!top_dirty) return false;
-    copy_rgb565(surface, framebuffer, GAME_WIDTH * GAME_HEIGHT);
+    const uint32_t *pixels = (const uint32_t *)plutovg_surface_get_data(surface);
+    int previous = -1;
+    for (int column = 0; column < GAME_WIDTH; ++column) {
+        // Center-sampled nearest scaling for the exact 4:5 ratio. Convert
+        // each source pixel once and copy repeated columns in one operation.
+        const int source = (4 * column + 2) / 5;
+        if (source == previous) {
+            memcpy(framebuffer, framebuffer - GAME_HEIGHT, GAME_HEIGHT * sizeof(*framebuffer));
+        } else {
+            const uint32_t *input = pixels + source * RASTER_HEIGHT;
+            uint16_t *output = framebuffer;
+            for (int row = 0; row < RASTER_HEIGHT; row += 4) {
+                output[0] = rgb565(input[0]);
+                output[1] = rgb565(input[1]);
+                output[2] = output[3] = rgb565(input[2]);
+                output[4] = rgb565(input[3]);
+                input += 4;
+                output += 5;
+            }
+        }
+        previous = source;
+        framebuffer += GAME_HEIGHT;
+    }
     top_dirty = false;
     return true;
 }
@@ -211,7 +238,9 @@ static bool set_matrix(JSContext *ctx, JSValueConst array)
         if (!valid) { JS_ThrowTypeError(ctx, "invalid drawing matrix"); return false; }
     }
     plutovg_matrix_t matrix;
-    plutovg_matrix_init(&matrix, -values[1], values[0], -values[3], values[2], GAME_HEIGHT - values[5], values[4]);
+    plutovg_matrix_init(&matrix, -values[1] * raster_scale, values[0] * raster_scale,
+        -values[3] * raster_scale, values[2] * raster_scale,
+        RASTER_HEIGHT - values[5] * raster_scale, values[4] * raster_scale);
     plutovg_canvas_set_matrix(canvas, &matrix);
     return true;
 }

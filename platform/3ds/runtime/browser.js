@@ -169,11 +169,14 @@ class Element extends EventTarget {
     set innerHTML(value) {
         this.replaceChildren();
         this.html = String(value);
-        parseFragment(this, this.html);
+        if (!this.html.includes("<") && !this.html.includes("&")) {
+            if (this.html) this.append(this.html);
+        } else parseFragment(this, this.html);
     }
 
     setAttribute(name, value) {
         value = String(value);
+        if (name === "id" && this.attributes.id !== value) this.ownerDocument.idsDirty = true;
         this.attributes[name] = value;
         if (name === "class") this.className = value;
         if (["value", "type", "src", "href", "title"].includes(name)) this[name] = value;
@@ -194,11 +197,15 @@ class Element extends EventTarget {
 
     getAttribute(name) { return this.attributes[name] ?? null; }
     hasAttribute(name) { return this.getAttribute(name) !== null; }
-    removeAttribute(name) { delete this.attributes[name]; }
+    removeAttribute(name) {
+        if (name === "id" && this.hasAttribute("id")) this.ownerDocument.idsDirty = true;
+        delete this.attributes[name];
+    }
     appendChild(node) {
         node.parentNode?.removeChild(node);
         node.parentNode = this;
         this.childNodes.push(node);
+        if (node instanceof Element) this.ownerDocument.idsDirty = true;
         if (this === this.ownerDocument.head && node.tagName === "SCRIPT" && node.src) {
             try { __loadScript(node.src); }
             catch (error) {
@@ -219,12 +226,16 @@ class Element extends EventTarget {
         if (index >= 0) {
             this.childNodes.splice(index, 1);
             node.parentNode = null;
+            if (node instanceof Element) this.ownerDocument.idsDirty = true;
         }
         return node;
     }
     remove() { this.parentNode?.removeChild(this); }
     replaceChildren(...nodes) {
-        for (const child of this.childNodes) child.parentNode = null;
+        for (const child of this.childNodes) {
+            child.parentNode = null;
+            if (child instanceof Element) this.ownerDocument.idsDirty = true;
+        }
         this.childNodes = [];
         delete this.html;
         this.append(...nodes);
@@ -353,7 +364,23 @@ const document = Object.assign(new EventTarget(), {
     },
     createElementNS(_namespace, tag) { return this.createElement(tag); },
     createTextNode(text) { return { textContent: String(text) }; },
-    getElementById(id) { return this.ids.get(id) || this.documentElement.querySelector(`#${id}`); },
+    getElementById(id) {
+        if (this.idsDirty) {
+            this.ids.clear();
+            const queue = [this.documentElement];
+            while (queue.length) {
+                const node = queue.pop();
+                const key = node.id;
+                if (key && !this.ids.has(key)) this.ids.set(key, node);
+                for (let i = node.childNodes.length - 1; i >= 0; --i) {
+                    const child = node.childNodes[i];
+                    if (child instanceof Element) queue.push(child);
+                }
+            }
+            this.idsDirty = false;
+        }
+        return this.ids.get(String(id)) ?? null;
+    },
     querySelectorAll(selector) { return this.documentElement.querySelectorAll(selector); },
     querySelector(selector) { return this.documentElement.querySelector(selector); },
     getElementsByClassName(name) { return this.documentElement.getElementsByClassName(name); },
@@ -361,6 +388,7 @@ const document = Object.assign(new EventTarget(), {
     visibilityState: "visible",
     readyState: "complete",
     ids: new Map(),
+    idsDirty: true,
 });
 function loadDocument(html) {
     const root = document.createElement("main");
@@ -370,7 +398,7 @@ function loadDocument(html) {
     document.body = root.querySelector("body");
     document.body.parentNode = document;
     document.activeElement = document.body;
-    for (const element of document.querySelectorAll("[id]")) document.ids.set(element.id, element);
+    document.idsDirty = true;
     // The browser exposes this ID before index.js creates its lexical binding.
     window.canvas = document.getElementById("canvas");
     for (const select of document.querySelectorAll("select")) {

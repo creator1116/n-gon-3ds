@@ -1,32 +1,51 @@
 function installNativePhysics() {
     // These kernels implement the bundled n-gon Matter.js revision. Other
     // editions can use their original algorithms and update signatures.
-    if (typeof __moveMatterShape !== "function" || Matter.version !== "0.18.0-alpha+0eeceb5") return;
+    if (typeof __integrateMatterBody !== "function" || Matter.version !== "0.18.0-alpha+0eeceb5") return;
 
     const overlapAxes = Matter.Collision._overlapAxes;
     Matter.Collision._overlapAxes = (result, verticesA, verticesB, axes) => {
         if (!__overlapMatterAxes(result, verticesA, verticesB, axes)) overlapAxes(result, verticesA, verticesB, axes);
     };
+    const originalContains = Matter.Vertices.contains;
+    Matter.Vertices.contains = (vertices, point) => __containsMatterPoint(vertices, point) ?? originalContains(vertices, point);
+    const originalSupports = Matter.Collision._findSupports;
+    const supports = [null, null];
+    Matter.Collision._findSupports = (a, b, normal, direction) => {
+        if (!__findMatterSupports(a, b, normal, direction, supports)) {
+            const fallback = originalSupports(a, b, normal, direction);
+            supports[0] = fallback[0];
+            supports[1] = fallback[1];
+        }
+        return supports;
+    };
     Matter.Bounds.update = __updateMatterBounds;
     installNativeSolvers();
     installNativeQueries();
+    const constraint = Matter.Constraint;
+    const originalJoint = constraint.solve;
+    constraint.solve = (joint, timeScale) => {
+        if (!__solveMatterJoint(joint, timeScale, constraint._minLength, constraint._torqueDampen)) originalJoint(joint, timeScale);
+    };
     const originalDetector = Matter.Detector.collisions;
     const bundledCollision = Matter.Collision.collides;
+    const bundledFilter = Matter.Detector.canCollide;
     Matter.Detector.collisions = detector => {
-        const candidates = __detectMatterPairs(detector.bodies);
+        const filtered = Matter.Detector.canCollide === bundledFilter;
+        const candidates = __detectMatterPairs(detector.bodies, filtered);
         if (!candidates) return originalDetector(detector);
         // The bundled detector never moves vertices while testing this list.
         const immutable = Matter.Collision.collides === bundledCollision;
         if (immutable) __cacheMatterPolygons(true);
-        try { return resolveMatterCandidates(detector, candidates); }
+        try { return resolveMatterCandidates(detector, candidates, filtered); }
         finally { if (immutable) __cacheMatterPolygons(false); }
     };
 
-    function resolveMatterCandidates(detector, candidates) {
+    function resolveMatterCandidates(detector, candidates, filtered) {
         const collisions = [];
         for (let i = 0; i < candidates.length; i += 2) {
             const a = candidates[i], b = candidates[i + 1];
-            if (!Matter.Detector.canCollide(a.collisionFilter, b.collisionFilter)) continue;
+            if (!filtered && !Matter.Detector.canCollide(a.collisionFilter, b.collisionFilter)) continue;
             const partsA = a.parts, partsB = b.parts;
             if (partsA.length === 1 && partsB.length === 1) {
                 const collision = Matter.Collision.collides(a, b, detector.pairs);
@@ -44,42 +63,11 @@ function installNativePhysics() {
         return collisions;
     }
 
-    Matter.Body.update = function(body, delta, timeScale, correction) {
-        const timeSquared = Math.pow(delta * timeScale * body.timeScale, 2);
-        const air = 1 - body.frictionAir * timeScale * body.timeScale;
-        const { position, positionPrev, velocity, force, parts } = body;
-        const vx = (position.x - positionPrev.x) * air * correction + force.x / body.mass * timeSquared;
-        const vy = (position.y - positionPrev.y) * air * correction + force.y / body.mass * timeSquared;
-        velocity.x = vx;
-        velocity.y = vy;
-        positionPrev.x = position.x;
-        positionPrev.y = position.y;
-        position.x += vx;
-        position.y += vy;
-        const spin = (body.angle - body.anglePrev) * air * correction + body.torque / body.inertia * timeSquared;
-        body.angularVelocity = spin;
-        body.anglePrev = body.angle;
-        body.angle += spin;
-        body.speed = Math.sqrt(vx * vx + vy * vy);
-        body.angularSpeed = Math.abs(spin);
-        const turn = spin !== 0;
-        const cosine = turn ? Math.cos(spin) : 1;
-        const sine = turn ? Math.sin(spin) : 0;
-        const x = position.x, y = position.y;
-        for (let i = 0; i < parts.length; ++i) {
-            const part = parts[i];
-            __moveMatterShape(part.vertices, part.axes, part.bounds, vx, vy, x, y, cosine, sine, turn);
-            if (i > 0) {
-                const center = part.position;
-                center.x += vx;
-                center.y += vy;
-                if (turn) {
-                    const dx = center.x - x, dy = center.y - y;
-                    center.x = x + (dx * cosine - dy * sine);
-                    center.y = y + (dx * sine + dy * cosine);
-                }
-            }
-        }
+    const originalBodiesUpdate = Matter.Engine._bodiesUpdate;
+    Matter.Body.update = __integrateMatterBody;
+    Matter.Engine._bodiesUpdate = function(bodies, delta, timeScale, correction, bounds) {
+        if (Matter.Body.update === __integrateMatterBody) __integrateMatterBodies(bodies, delta, timeScale, correction);
+        else originalBodiesUpdate(bodies, delta, timeScale, correction, bounds);
     };
 }
 
@@ -123,6 +111,7 @@ function installNativeQueries() {
 function installNativeSolvers() {
     const { Engine, Resolver } = Matter;
     const update = Engine.update;
+    Resolver.postSolvePosition = bodies => __finishMatterPositions(bodies, Resolver._positionWarming);
     let active;
 
     Engine.update = function(engine, delta, correction) {

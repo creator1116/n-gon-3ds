@@ -39,6 +39,11 @@ function bootGame(html) {
     simulation.draw.bodyDefault = drawVisibleBlocks;
     mobs.drawDefault = drawVisibleMobs;
     simulation.clearTimeouts = () => timers.clear();
+    const drawLeg = m.skin.defaultDrawLegs;
+    m.skin.defaultDrawLegs = function(stroke) {
+        if (ctx.rendering) drawLeg.call(this, stroke);
+        else m.flipLegs = m.angle > -Math.PI / 2 && m.angle < Math.PI / 2 ? 1 : -1;
+    };
     __drawing(6, "#f3f3f3");
     __drawing(7, "n-gon", 200, 120, 46, "center", "middle", [1, 0, 0, 1, 0, 0], "#222", 1, 1);
     menuStarted = true;
