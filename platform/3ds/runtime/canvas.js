@@ -57,7 +57,7 @@ class Path2D {
         this.hasPoint = false;
         this.left = this.top = Infinity;
         this.right = this.bottom = -Infinity;
-        this.packed = this.retained = null;
+        this.retained = null;
     }
     reserve(count) {
         const start = this.length;
@@ -67,7 +67,7 @@ class Path2D {
             larger.set(this.commands.subarray(0, start));
             this.commands = larger;
         }
-        this.packed = this.retained = null;
+        this.retained = null;
         return start;
     }
     point(index, x, y) {
@@ -78,7 +78,7 @@ class Path2D {
         if (y < this.top) this.top = y;
         if (y > this.bottom) this.bottom = y;
     }
-    buffer() { return this.packed ??= this.commands.subarray(0, this.length); }
+    buffer() { return this.commands.subarray(0, this.length); }
     moveTo(x, y) {
         const offset = this.reserve(3);
         this.commands[offset] = 0;
@@ -248,13 +248,15 @@ class CanvasContext {
     beginPath() { this.path.reset(); }
     moveTo(x, y) { if (this.rendering) this.path.moveTo(x, y); }
     lineTo(x, y) { if (this.rendering) this.path.lineTo(x, y); }
-    quadraticCurveTo(...args) { if (this.rendering) this.path.quadraticCurveTo(...args); }
-    bezierCurveTo(...args) { if (this.rendering) this.path.bezierCurveTo(...args); }
+    quadraticCurveTo(a, b, x, y) { if (this.rendering) this.path.quadraticCurveTo(a, b, x, y); }
+    bezierCurveTo(a, b, c, d, x, y) { if (this.rendering) this.path.bezierCurveTo(a, b, c, d, x, y); }
     closePath() { if (this.rendering) this.path.closePath(); }
-    rect(...args) { if (this.rendering) this.path.rect(...args); }
-    arc(...args) { if (this.rendering) this.path.arc(...args); }
-    arcTo(...args) { if (this.rendering) this.path.arcTo(...args); }
-    ellipse(...args) { if (this.rendering) this.path.ellipse(...args); }
+    rect(x, y, width, height) { if (this.rendering) this.path.rect(x, y, width, height); }
+    arc(x, y, radius, start, end, ccw) { if (this.rendering) this.path.arc(x, y, radius, start, end, ccw); }
+    arcTo(x, y, nextX, nextY, radius) { if (this.rendering) this.path.arcTo(x, y, nextX, nextY, radius); }
+    ellipse(x, y, rx, ry, rotation, start, end, ccw) {
+        if (this.rendering) this.path.ellipse(x, y, rx, ry, rotation, start, end, ccw);
+    }
     translate(x, y) { this.matrix = this.matrix.translate(x, y); }
     scale(x, y) { this.matrix = this.matrix.scale(x, y); }
     rotate(angle) { this.matrix = this.matrix.rotateRadians(angle); }
@@ -328,16 +330,16 @@ class CanvasContext {
         }
         const operator = this.globalCompositeOperation === "destination-out" ? 2 : 0;
         const winding = rule === "evenodd" ? 1 : 0;
-        const packed = path.retained ?? path.buffer();
+        const packed = path.retained ?? path.commands;
         const matrix = this.matrix.nativeValues();
-        if (operation === 5) { __drawing(5, packed, matrix, 0, 1, winding); return; }
+        if (operation === 5) { __drawing(5, packed, matrix, 0, 1, winding, path.length); return; }
         const fill = nativePaint(style);
         if (operation === 1) {
             const join = this.lineJoin === "round" ? 1 : this.lineJoin === "bevel" ? 2 : 0;
             const cap = this.lineCap === "round" ? 1 : this.lineCap === "square" ? 2 : 0;
             __drawing(1, packed, matrix, fill, this.globalAlpha, operator | (join << 2) | (cap << 4),
-                this.lineWidth, this.miterLimit, this.dashes, this.lineDashOffset);
-        } else __drawing(operation, packed, matrix, fill, this.globalAlpha, operator | winding);
+                this.lineWidth, this.miterLimit, this.dashes, this.lineDashOffset, path.length);
+        } else __drawing(operation, packed, matrix, fill, this.globalAlpha, operator | winding, path.length);
     }
     fillRect(x, y, width, height) {
         if (this.rendering) this.paintRect(x, y, width, height, this.fillStyle);

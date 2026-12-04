@@ -173,6 +173,7 @@ function installNativeQueries() {
 function installNativeSolvers() {
     const { Engine, Resolver } = Matter;
     const update = Engine.update;
+    Resolver.preSolvePosition = __countMatterPositionContacts;
     Resolver.postSolvePosition = bodies => __finishMatterPositions(bodies, Resolver._positionWarming);
     let active;
 

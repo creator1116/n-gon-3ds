@@ -52,7 +52,7 @@ typedef struct {
 typedef struct {
     JSValue object;
     Point offset_a, offset_b;
-    double normal_impulse, tangent_impulse;
+    double normal_impulse, tangent_impulse, effective_mass;
 } SolverContact;
 
 typedef struct {
@@ -1057,12 +1057,19 @@ static bool solver_pair(JSContext *ctx, SolverPair *pair, SolverBody *bodies, ui
     pair->friction = read_number(ctx, object, solver_atoms[FRICTION]);
     pair->friction_limit = pair->friction * read_number(ctx, object, solver_atoms[STATIC_FRICTION]) * friction_multiplier * scale;
     pair->restitution = read_number(ctx, object, solver_atoms[RESTITUTION]);
+    const double share = 1.0 / count;
+    const double inverse_mass = pair->a->inverse_mass + pair->b->inverse_mass;
     for (uint32_t i = 0; i < count; ++i) {
         SolverContact *contact = &pair->contacts[i];
         contact->object = JS_GetPropertyUint32(ctx, contacts, i);
         Point vertex = solver_point(ctx, contact->object, VERTEX);
         contact->offset_a = (Point){vertex.x - pair->a->position.x, vertex.y - pair->a->position.y};
         contact->offset_b = (Point){vertex.x - pair->b->position.x, vertex.y - pair->b->position.y};
+        // The contact arms and body mass stay fixed across velocity iterations.
+        const double cross_a = contact->offset_a.x * pair->normal.y - contact->offset_a.y * pair->normal.x;
+        const double cross_b = contact->offset_b.x * pair->normal.y - contact->offset_b.y * pair->normal.x;
+        contact->effective_mass = share / (inverse_mass + pair->a->inverse_inertia * cross_a * cross_a
+            + pair->b->inverse_inertia * cross_b * cross_b);
         contact->normal_impulse = read_number(ctx, contact->object, solver_atoms[NORMAL_IMPULSE]);
         contact->tangent_impulse = read_number(ctx, contact->object, solver_atoms[TANGENT_IMPULSE]);
     }
@@ -1105,8 +1112,6 @@ static void solve_pair(SolverPair *pair, double scale, double resting_normal, do
     b->velocity = (Point){b->position.x - b->previous.x, b->position.y - b->previous.y};
     a->spin = a->angle - a->previous_angle;
     b->spin = b->angle - b->previous_angle;
-    const double share = 1.0 / pair->contact_count;
-    const double inverse_mass = a->inverse_mass + b->inverse_mass;
     for (uint32_t i = 0; i < pair->contact_count; ++i) {
         SolverContact *contact = &pair->contacts[i];
         Point arm_a = contact->offset_a, arm_b = contact->offset_b;
@@ -1123,12 +1128,8 @@ static void solve_pair(SolverPair *pair, double scale, double resting_normal, do
             tangent = pair->friction * (tangent_speed > 0 ? 1 : -1) * scale;
             tangent = fmin(fmax(tangent, -max_tangent), max_tangent);
         }
-        double cross_a = arm_a.x * pair->normal.y - arm_a.y * pair->normal.x;
-        double cross_b = arm_b.x * pair->normal.y - arm_b.y * pair->normal.x;
-        double effective_mass = share / (inverse_mass + a->inverse_inertia * cross_a * cross_a
-            + b->inverse_inertia * cross_b * cross_b);
-        double normal = (1 + pair->restitution) * normal_speed * effective_mass;
-        tangent *= effective_mass;
+        double normal = (1 + pair->restitution) * normal_speed * contact->effective_mass;
+        tangent *= contact->effective_mass;
         if (normal_speed * normal_speed > resting_normal && normal_speed < 0) contact->normal_impulse = 0;
         else {
             double previous = contact->normal_impulse;
@@ -1315,6 +1316,31 @@ typedef struct {
     Point normal, penetration;
     double separation, slop;
 } PositionPair;
+
+static JSValue count_position_contacts(JSContext *ctx, JSValueConst self, int argc, JSValueConst *args)
+{
+    (void)self;
+    if (!argc) return JS_ThrowTypeError(ctx, "missing Matter.js contact pairs");
+    const uint32_t count = count_values(ctx, args[0]);
+    for (uint32_t i = 0; i < count; ++i) {
+        JSValue pair = JS_GetPropertyUint32(ctx, args[0], i);
+        if (solver_flag(ctx, pair, ACTIVE)) {
+            JSValue contacts = JS_GetProperty(ctx, pair, solver_atoms[CONTACTS]);
+            JSValue collision = JS_GetProperty(ctx, pair, solver_atoms[COLLISION]);
+            const uint32_t touching = count_values(ctx, contacts);
+            JSValue a = JS_GetProperty(ctx, collision, solver_atoms[PARENT_A]);
+            JSValue b = JS_GetProperty(ctx, collision, solver_atoms[PARENT_B]);
+            write_number(ctx, a, TOTAL_CONTACTS, read_number(ctx, a, solver_atoms[TOTAL_CONTACTS]) + touching);
+            write_number(ctx, b, TOTAL_CONTACTS, read_number(ctx, b, solver_atoms[TOTAL_CONTACTS]) + touching);
+            JS_FreeValue(ctx, b);
+            JS_FreeValue(ctx, a);
+            JS_FreeValue(ctx, collision);
+            JS_FreeValue(ctx, contacts);
+        }
+        JS_FreeValue(ctx, pair);
+    }
+    return JS_UNDEFINED;
+}
 
 static PositionBody *position_body(JSContext *ctx, PositionBody *bodies, uint32_t *count,
     JSValue object, double dampen)
@@ -1509,6 +1535,7 @@ void physics_install(JSContext *ctx, JSValueConst global)
     JS_SetPropertyStr(ctx, global, "__updateMatterPair", JS_NewCFunction(ctx, update_pair, "__updateMatterPair", 4));
     JS_SetPropertyStr(ctx, global, "__cacheMatterPolygons", JS_NewCFunction(ctx, cache_polygons, "__cacheMatterPolygons", 1));
     JS_SetPropertyStr(ctx, global, "__solveMatterVelocity", JS_NewCFunction(ctx, solve_velocity, "__solveMatterVelocity", 7));
+    JS_SetPropertyStr(ctx, global, "__countMatterPositionContacts", JS_NewCFunction(ctx, count_position_contacts, "__countMatterPositionContacts", 1));
     JS_SetPropertyStr(ctx, global, "__solveMatterPosition", JS_NewCFunction(ctx, solve_position, "__solveMatterPosition", 4));
     JS_SetPropertyStr(ctx, global, "__finishMatterPositions", JS_NewCFunction(ctx, finish_positions, "__finishMatterPositions", 2));
     JS_SetPropertyStr(ctx, global, "__detectMatterPairs", JS_NewCFunction(ctx, broadphase, "__detectMatterPairs", 2));

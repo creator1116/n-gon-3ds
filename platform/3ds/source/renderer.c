@@ -288,7 +288,7 @@ static bool set_matrix(JSContext *ctx, JSValueConst array)
     return true;
 }
 
-static bool load_path(JSContext *ctx, JSValueConst array, plutovg_path_t *output)
+static bool load_path(JSContext *ctx, JSValueConst array, size_t limit, plutovg_path_t *output)
 {
     size_t offset, bytes, element_size, size;
     JSValue buffer = JS_GetTypedArrayBuffer(ctx, array, &offset, &bytes, &element_size);
@@ -296,11 +296,13 @@ static bool load_path(JSContext *ctx, JSValueConst array, plutovg_path_t *output
     const uint8_t *data = JS_GetArrayBuffer(ctx, &size, buffer);
     if (!data || element_size != sizeof(double) || offset > size || bytes > size - offset) {
         JS_FreeValue(ctx, buffer);
+        JS_ThrowTypeError(ctx, "invalid drawing path");
         return false;
     }
     plutovg_path_reset(output);
     const double *path = (const double *)(data + offset);
-    size_t count = bytes / sizeof(double);
+    const size_t capacity = bytes / sizeof(double);
+    const size_t count = limit < capacity ? limit : capacity;
     static const size_t sizes[] = {2, 2, 4, 6, 0};
     for (size_t i = 0; i < count;) {
         double opcode = path[i++];
@@ -338,7 +340,7 @@ static JSValue retain_path(JSContext *ctx, JSValueConst commands)
     }
     plutovg_path_t *path = plutovg_path_create();
     if (!path) return JS_ThrowOutOfMemory(ctx);
-    if (!load_path(ctx, commands, path)) { plutovg_path_destroy(path); return JS_EXCEPTION; }
+    if (!load_path(ctx, commands, SIZE_MAX, path)) { plutovg_path_destroy(path); return JS_EXCEPTION; }
     JSValue result = JS_NewObjectClass(ctx, path_class);
     if (JS_IsException(result)) plutovg_path_destroy(path);
     else JS_SetOpaque(result, path);
@@ -418,9 +420,14 @@ JSValue renderer_draw(JSContext *ctx, JSValueConst this_value, int argc, JSValue
     if (!argc || JS_ToInt32(ctx, &op, args[0])) return JS_EXCEPTION;
     switch (op) {
     case 0: case 1: case 5: {
-        if (argc < (op == 1 ? 10 : 6)) return JS_ThrowTypeError(ctx, "invalid drawing arguments");
+        const int length_arg = op == 1 ? 10 : 6;
+        if (argc <= length_arg) return JS_ThrowTypeError(ctx, "invalid drawing arguments");
         plutovg_path_t *path = path_class ? JS_GetOpaque(args[1], path_class) : NULL;
-        if (!path && !load_path(ctx, args[1], plutovg_canvas_get_path(canvas))) return JS_EXCEPTION;
+        if (!path) {
+            uint32_t length;
+            if (JS_ToUint32(ctx, &length, args[length_arg]) < 0 ||
+                !load_path(ctx, args[1], length, plutovg_canvas_get_path(canvas))) return JS_EXCEPTION;
+        }
         unsigned options = (unsigned)number(ctx, args[5]);
         if (!set_matrix(ctx, args[2])) return JS_EXCEPTION;
         plutovg_canvas_set_fill_rule(canvas, (options & 1)
