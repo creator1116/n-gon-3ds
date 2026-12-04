@@ -5,7 +5,6 @@
 #include <math.h>
 #include <stdbool.h>
 
-typedef struct { double x, y; } Point;
 enum { MAX_NATIVE_VERTICES = 96 };
 enum { POLYGON_SLOTS = 512, POLYGON_POINTS = 6144 };
 
@@ -102,8 +101,9 @@ static void write_point(JSContext *ctx, JSValueConst object, Point point)
 
 static uint32_t count_values(JSContext *ctx, JSValueConst array)
 {
-    JSValue value = JS_GetProperty(ctx, array, length_atom);
     uint32_t length = 0;
+    if (ngon_quickjs_array_length(array, &length)) return length;
+    JSValue value = JS_GetProperty(ctx, array, length_atom);
     JS_ToUint32(ctx, &length, value);
     JS_FreeValue(ctx, value);
     return length;
@@ -161,7 +161,9 @@ static Polygon read_polygon(JSContext *ctx, JSValueConst array, Point *scratch)
         entry->array = JS_DupValue(ctx, array);
         entry->polygon = (Polygon){points, length};
     }
-    for (uint32_t i = 0; i < length; ++i) points[i] = read_at(ctx, array, i);
+    for (uint32_t i = ngon_quickjs_read_points(array, x_atom, y_atom, points, length); i < length; ++i) {
+        points[i] = read_at(ctx, array, i);
+    }
     return (Polygon){points, length};
 }
 
@@ -198,24 +200,17 @@ static void transform_vertices(JSContext *ctx, JSValueConst vertices, JSValueCon
     Point min = {INFINITY, INFINITY};
     Point max = {-INFINITY, -INFINITY};
     const uint32_t count = count_values(ctx, vertices);
-    for (uint32_t i = 0; i < count; ++i) {
+    const uint32_t moved = move ? ngon_quickjs_move_points(vertices, x_atom, y_atom, count,
+        movement, origin, cosine, sine, turn, &min, &max) : 0;
+    for (uint32_t i = moved; i < count; ++i) {
         JSValue vertex = JS_GetPropertyUint32(ctx, vertices, i);
         Point p = read_point(ctx, vertex);
         if (move) {
-            p.x += movement.x;
-            p.y += movement.y;
-            if (turn) {
-                p = rotate((Point){p.x - origin.x, p.y - origin.y}, cosine, sine);
-                p.x += origin.x;
-                p.y += origin.y;
-            }
+            p = ngon_move_point(p, movement, origin, cosine, sine, turn);
             write_point(ctx, vertex, p);
         }
         JS_FreeValue(ctx, vertex);
-        if (p.x < min.x) min.x = p.x;
-        if (p.y < min.y) min.y = p.y;
-        if (p.x > max.x) max.x = p.x;
-        if (p.y > max.y) max.y = p.y;
+        ngon_extend_point_bounds(p, &min, &max);
     }
     update_bounds(ctx, bounds, min, max, velocity ? *velocity : (Point){0, 0}, velocity != NULL);
 }
@@ -671,6 +666,32 @@ static JSValue clear_forces(JSContext *ctx, JSValueConst self, int argc, JSValue
         JS_FreeValue(ctx, force);
         JS_FreeValue(ctx, body);
     }
+    return JS_UNDEFINED;
+}
+
+static void apply_vertical_force(JSContext *ctx, JSValueConst body, double gravity)
+{
+    JSValue force = JS_GetProperty(ctx, body, solver_atoms[FORCE]);
+    const double y = read_number(ctx, force, y_atom) + read_number(ctx, body, solver_atoms[MASS]) * gravity;
+    if (!ngon_quickjs_write_number(force, y_atom, y)) JS_SetProperty(ctx, force, y_atom, JS_NewFloat64(ctx, y));
+    JS_FreeValue(ctx, force);
+}
+
+static JSValue apply_gravity(JSContext *ctx, JSValueConst self, int argc, JSValueConst *args)
+{
+    (void)self;
+    if (argc < 4) return JS_ThrowTypeError(ctx, "missing gravity parameters");
+    const double gravity = number(ctx, args[3]);
+    for (int group = 0; group < 2; ++group) {
+        if (JS_IsNull(args[group])) continue;
+        const uint32_t count = count_values(ctx, args[group]);
+        for (uint32_t i = 0; i < count; ++i) {
+            JSValue body = JS_GetPropertyUint32(ctx, args[group], i);
+            if (!solver_flag(ctx, body, STATIC)) apply_vertical_force(ctx, body, gravity);
+            JS_FreeValue(ctx, body);
+        }
+    }
+    apply_vertical_force(ctx, args[2], gravity);
     return JS_UNDEFINED;
 }
 
@@ -1618,6 +1639,7 @@ void physics_install(JSContext *ctx, JSValueConst global)
     JS_SetPropertyStr(ctx, global, "__integrateMatterBody", JS_NewCFunction(ctx, body_update, "__integrateMatterBody", 4));
     JS_SetPropertyStr(ctx, global, "__integrateMatterBodies", JS_NewCFunction(ctx, bodies_update, "__integrateMatterBodies", 4));
     JS_SetPropertyStr(ctx, global, "__clearMatterForces", JS_NewCFunction(ctx, clear_forces, "__clearMatterForces", 1));
+    JS_SetPropertyStr(ctx, global, "__applyMatterGravity", JS_NewCFunction(ctx, apply_gravity, "__applyMatterGravity", 4));
     JS_SetPropertyStr(ctx, global, "__warmMatterConstraints", JS_NewCFunction(ctx, warm_constraints, "__warmMatterConstraints", 3));
     JS_SetPropertyStr(ctx, global, "__solveMatterJoint", JS_NewCFunction(ctx, solve_joint, "__solveMatterJoint", 4));
     JS_SetPropertyStr(ctx, global, "__updateMatterBounds", JS_NewCFunction(ctx, bounds_only, "__updateMatterBounds", 3));

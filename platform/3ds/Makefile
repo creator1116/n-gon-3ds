@@ -42,6 +42,7 @@ $(FONT)/Abel-Regular.ttf $(FONT)/OFL.txt:
 	mv $@.tmp $@
 
 $(BUILD)/physics.o $(BUILD)/quickjs.o: CFLAGS += $(LTO)
+$(BUILD)/physics.o: CFLAGS += -fno-math-errno
 
 $(HOST_OBJECTS): $(BUILD)/%.o: source/%.c Makefile | deps
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Wall -Wextra -c $< -o $@

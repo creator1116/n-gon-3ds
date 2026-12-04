@@ -3,8 +3,35 @@
 
 #include "quickjs.h"
 
+typedef struct { double x, y; } Point;
+
 bool ngon_quickjs_read_point(JSValueConst object, JSAtom x, JSAtom y, double *px, double *py);
 bool ngon_quickjs_write_point(JSValueConst object, JSAtom x, JSAtom y, double px, double py);
+bool ngon_quickjs_array_length(JSValueConst array, uint32_t *length);
+uint32_t ngon_quickjs_read_points(JSValueConst array, JSAtom x, JSAtom y, Point *points, uint32_t count);
+uint32_t ngon_quickjs_move_points(JSValueConst array, JSAtom x, JSAtom y, uint32_t count,
+    Point movement, Point origin, double cosine, double sine, bool turn, Point *minimum, Point *maximum);
+
+static inline Point ngon_move_point(Point point, Point movement, Point origin, double cosine, double sine, bool turn)
+{
+    point.x += movement.x;
+    point.y += movement.y;
+    if (turn) {
+        const double dx = point.x - origin.x, dy = point.y - origin.y;
+        point = (Point){dx * cosine - dy * sine, dx * sine + dy * cosine};
+        point.x += origin.x;
+        point.y += origin.y;
+    }
+    return point;
+}
+
+static inline void ngon_extend_point_bounds(Point point, Point *minimum, Point *maximum)
+{
+    if (point.x < minimum->x) minimum->x = point.x;
+    if (point.y < minimum->y) minimum->y = point.y;
+    if (point.x > maximum->x) maximum->x = point.x;
+    if (point.y > maximum->y) maximum->y = point.y;
+}
 bool ngon_quickjs_read_point_field(JSValueConst object, JSAtom field, JSAtom x, JSAtom y, double *px, double *py);
 bool ngon_quickjs_read_number(JSValueConst object, JSAtom field, double *value);
 bool ngon_quickjs_write_number(JSValueConst object, JSAtom field, double value);

@@ -486,6 +486,7 @@ const mobs = {
             },
             carriedPowerUps: null, //allocated lazily when a mob grabs a power up
             healthBar1() {
+                if (ctx.rendering === false) return;
                 const h = this.radius * 0.3;
                 const w = this.radius * 2;
                 const x = this.position.x - w / 2;
@@ -496,6 +497,7 @@ const mobs = {
                 ctx.fillRect(x, y, w * this.health, h);
             },
             healthBar2() {
+                if (ctx.rendering === false) return;
                 const x1 = this.position.x - this.radius
                 const x2 = this.position.x + this.radius
                 const y = this.position.y - this.radius
@@ -524,6 +526,7 @@ const mobs = {
                 ctx.stroke()
             },
             healthBar4() {
+                if (ctx.rendering === false) return;
                 const w = this.radius * 0.43;
                 const x = this.position.x - this.radius;
                 const y = this.position.y - this.radius * 1.4;
@@ -544,6 +547,7 @@ const mobs = {
                 }
             },
             healthBar5() { //healthBar1 but 1.8x wider and 1.1x taller with a black outline, the extra height goes up so the bottom edge matches healthBar1
+                if (ctx.rendering === false) return;
                 const h = this.radius * 0.33;
                 const w = this.radius * 3.6;
                 const x = this.position.x - w / 2;

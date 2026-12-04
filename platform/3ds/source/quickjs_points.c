@@ -40,6 +40,57 @@ bool ngon_quickjs_write_point(JSValueConst object, JSAtom x, JSAtom y, double px
     return true;
 }
 
+bool ngon_quickjs_array_length(JSValueConst value, uint32_t *length)
+{
+    if (!JS_IsObject(value)) return false;
+    const JSObject *array = JS_VALUE_GET_OBJ(value);
+    if (array->class_id != JS_CLASS_ARRAY) return false;
+    // QuickJS stores an ordinary array's length in its first property slot.
+    const JSValue size = array->prop[0].u.value;
+    if (JS_VALUE_GET_TAG(size) != JS_TAG_INT) return false;
+    *length = JS_VALUE_GET_INT(size);
+    return true;
+}
+
+// Dense array elements remain valid while these loops perform only direct data accesses.
+// Return the prefix handled so callers can use the general property APIs from there.
+static const JSValue *dense_points(JSValueConst value, uint32_t count)
+{
+    if (!JS_IsObject(value)) return NULL;
+    const JSObject *array = JS_VALUE_GET_OBJ(value);
+    if (array->class_id != JS_CLASS_ARRAY || !array->fast_array || count > array->u.array.count) return NULL;
+    return array->u.array.u.values;
+}
+
+uint32_t ngon_quickjs_read_points(JSValueConst array, JSAtom x, JSAtom y, Point *points, uint32_t count)
+{
+    const JSValue *values = dense_points(array, count);
+    if (!values) return 0;
+    uint32_t i = 0;
+    for (; i < count; ++i) {
+        if (!ngon_quickjs_read_point(values[i], x, y, &points[i].x, &points[i].y)) break;
+    }
+    return i;
+}
+
+uint32_t ngon_quickjs_move_points(JSValueConst array, JSAtom x, JSAtom y, uint32_t count,
+    Point movement, Point origin, double cosine, double sine, bool turn, Point *minimum, Point *maximum)
+{
+    const JSValue *values = dense_points(array, count);
+    if (!values) return 0;
+    uint32_t i = 0;
+    for (; i < count; ++i) {
+        JSProperty *fields = point_properties(values[i], x, y, true);
+        if (!fields) break;
+        Point point = {point_number(fields[0].u.value), point_number(fields[1].u.value)};
+        point = ngon_move_point(point, movement, origin, cosine, sine, turn);
+        fields[0].u.value = __JS_NewFloat64(point.x);
+        fields[1].u.value = __JS_NewFloat64(point.y);
+        ngon_extend_point_bounds(point, minimum, maximum);
+    }
+    return i;
+}
+
 static JSProperty *own_data_property(JSValueConst value, JSAtom field, bool writable)
 {
     if (!JS_IsObject(value)) return NULL;

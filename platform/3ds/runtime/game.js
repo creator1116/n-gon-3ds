@@ -22,8 +22,8 @@ let timingStart;
 let timingSteps = 0;
 let timingFrames = 0;
 let timingLabel = "60 TPS / 30 FPS target";
-const rasterIncreaseThreshold = [14.5, 17.5, 21.5];
-const rasterDecreaseThreshold = [0, 11.5, 12, 16];
+const rasterIncreaseThreshold = [14.5, 17.5, 21.5, 27];
+const rasterDecreaseThreshold = [0, 11.5, 12, 16, 21];
 let rasterTier = 0;
 let averageFrameWork = 0;
 let rasterChangeSince;
@@ -32,6 +32,10 @@ function bootGame(html) {
     loadDocument(html);
     for (const script of document.querySelectorAll("script[src]")) __loadScript(script.src);
     installNativePhysics();
+    if (typeof __applyMatterGravity === "function") {
+        simulation.gravity = () => __applyMatterGravity(m.isTimeDilated ? null : powerUp, m.isTimeDilated ? null : body,
+            player, simulation.g);
+    }
     // The interactive web title uses SVG layout. The lower screen presents the
     // same start, tutorial and continue actions through native buttons.
     titlePage.stop();
@@ -102,26 +106,38 @@ function drawVisibleBlocks() {
 function drawVisibleMobs() {
     if (!ctx.rendering) return;
     ctx.lineWidth = 2;
+    const batchOpaque = rasterTier > 0 && ctx.globalAlpha === 1 && ctx.globalCompositeOperation === "source-over";
+    let pendingFill;
     for (let i = mob.length - 1; i >= 0; --i) {
         const enemy = mob[i];
         const { min, max } = enemy.bounds;
         if (!ctx.isVisible(min.x, min.y, max.x, max.y, 3)) continue;
+        // Combine adjacent opaque, unoutlined shapes of the same color. The
+        // order of different colors and every state-bearing outline is kept.
+        const fill = batchOpaque && (enemy.stroke === "transparent" || (enemy.stroke === "#000" && !enemy.isBoss))
+            ? nativePaint(enemy.fill) : undefined;
+        const canBatch = typeof fill === "number" && (fill & 255) === 255;
+        if (pendingFill !== undefined && (!canBatch || fill !== pendingFill)) {
+            ctx.fill();
+            pendingFill = undefined;
+        }
+        if (canBatch) {
+            if (pendingFill === undefined) ctx.beginPath();
+            addPolygon(ctx, enemy.vertices);
+            ctx.fillStyle = enemy.fill;
+            pendingFill = fill;
+            continue;
+        }
         ctx.beginPath();
         addPolygon(ctx, enemy.vertices);
         ctx.fillStyle = enemy.fill;
         ctx.fill();
         if (enemy.stroke !== "transparent") {
-            // Keep colored, translucent, and boss outlines, which can convey
-            // gameplay state. Drop default opaque outlines under load.
-            if (rasterTier > 0 && enemy.stroke === "#000" && !enemy.isBoss &&
-                ctx.globalAlpha === 1 && ctx.globalCompositeOperation === "source-over") {
-                const fill = nativePaint(enemy.fill);
-                if (typeof fill === "number" && (fill & 255) === 255) continue;
-            }
             ctx.strokeStyle = enemy.stroke;
             ctx.stroke();
         }
     }
+    if (pendingFill !== undefined) ctx.fill();
 }
 
 function updateInput(held, pressed, moveX, moveY, stickX, stickY, touchY) {
@@ -214,7 +230,7 @@ function updateRasterBudget(started, running) {
     }
     const work = __clock() - started;
     averageFrameWork += (Math.min(work, 50) - averageFrameWork) / 8;
-    const increase = rasterTier < 3 && averageFrameWork > rasterIncreaseThreshold[rasterTier];
+    const increase = rasterTier < rasterIncreaseThreshold.length && averageFrameWork > rasterIncreaseThreshold[rasterTier];
     const decrease = rasterTier > 0 && averageFrameWork < rasterDecreaseThreshold[rasterTier];
     if (!increase && !decrease) {
         rasterChangeSince = undefined;
@@ -225,7 +241,7 @@ function updateRasterBudget(started, running) {
     if (started - rasterChangeSince >= delay) {
         rasterTier += increase ? 1 : -1;
         rasterChangeSince = undefined;
-        ctx.simplifyEffects = rasterTier === rasterIncreaseThreshold.length;
+        ctx.simplifyEffects = rasterTier >= 3;
         __drawing(14, rasterTier);
     }
 }
