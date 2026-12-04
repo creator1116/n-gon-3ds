@@ -1,0 +1,367 @@
+#include "renderer.h"
+
+#include <math.h>
+#include <stddef.h>
+#include <string.h>
+#include <plutovg.h>
+
+static plutovg_surface_t *surface;
+static plutovg_canvas_t *canvas;
+static plutovg_font_face_t *font;
+static plutovg_surface_t *hud_surface;
+static plutovg_canvas_t *hud_canvas;
+static bool top_dirty;
+static bool hud_dirty;
+static unsigned save_depth;
+static JSClassID path_class;
+
+bool renderer_init(const char *font_path)
+{
+    // Both LCDs store columns from bottom to top. Rotating the canvas once
+    // lets presentation read and write both buffers in linear order.
+    surface = plutovg_surface_create(GAME_HEIGHT, GAME_WIDTH);
+    if (!surface) return false;
+    canvas = plutovg_canvas_create(surface);
+    font = plutovg_font_face_load_from_file(font_path, 0);
+    hud_surface = plutovg_surface_create(GAME_HEIGHT, HUD_WIDTH);
+    if (hud_surface) hud_canvas = plutovg_canvas_create(hud_surface);
+    if (hud_canvas) {
+        plutovg_matrix_t rotation;
+        plutovg_matrix_init(&rotation, 0, 1, -1, 0, GAME_HEIGHT, 0);
+        plutovg_canvas_set_matrix(hud_canvas, &rotation);
+    }
+    return canvas && font && hud_canvas;
+}
+
+void renderer_destroy(void)
+{
+    if (font) plutovg_font_face_destroy(font);
+    if (canvas) plutovg_canvas_destroy(canvas);
+    if (surface) plutovg_surface_destroy(surface);
+    if (hud_canvas) plutovg_canvas_destroy(hud_canvas);
+    if (hud_surface) plutovg_surface_destroy(hud_surface);
+}
+
+static void copy_rgb565(plutovg_surface_t *source, uint16_t *framebuffer, size_t pixel_count)
+{
+    const uint32_t *pixels = (const uint32_t *)plutovg_surface_get_data(source);
+    for (size_t i = 0; i < pixel_count; ++i) {
+        uint32_t rgba = pixels[i];
+        framebuffer[i] = ((rgba >> 8) & 0xf800u) | ((rgba >> 5) & 0x07e0u) | ((rgba >> 3) & 0x001fu);
+    }
+}
+
+bool renderer_copy_to_screen(uint16_t *framebuffer)
+{
+    if (!top_dirty) return false;
+    copy_rgb565(surface, framebuffer, GAME_WIDTH * GAME_HEIGHT);
+    top_dirty = false;
+    return true;
+}
+
+void renderer_set_hud(const char *text)
+{
+    const plutovg_color_t background = {0.06f, 0.08f, 0.11f, 1};
+    plutovg_surface_clear(hud_surface, &background);
+    for (int row = 0; *text && row < 14; ++row) {
+        const char *end = strchr(text, '\n');
+        if (!end) end = text + strlen(text);
+        float y = 20 + row * 16;
+        bool highlight = text[0] == '>';
+        if (highlight) {
+            plutovg_canvas_set_rgb(hud_canvas, 0.16f, 0.25f, 0.32f);
+            plutovg_canvas_fill_rect(hud_canvas, 8, y - 13, 304, 16);
+        }
+        plutovg_canvas_set_font(hud_canvas, font, row == 0 ? 18 : 14);
+        plutovg_canvas_set_rgb(hud_canvas, 0.92f, 0.95f, 0.97f);
+        if (end > text) plutovg_canvas_fill_text(hud_canvas, text, end - text,
+            PLUTOVG_TEXT_ENCODING_UTF8, 13, y);
+        text = *end ? end + 1 : end;
+    }
+    hud_dirty = true;
+}
+
+bool renderer_copy_hud(uint16_t *framebuffer)
+{
+    if (!hud_dirty) return false;
+    copy_rgb565(hud_surface, framebuffer, HUD_WIDTH * GAME_HEIGHT);
+    hud_dirty = false;
+    return true;
+}
+
+static float number(JSContext *ctx, JSValueConst arg)
+{
+    double value;
+    return JS_ToFloat64(ctx, &value, arg) == 0 && isfinite(value) ? (float)value : 0;
+}
+
+static float number_at(JSContext *ctx, JSValueConst array, uint32_t index)
+{
+    JSValue value = JS_GetPropertyUint32(ctx, array, index);
+    float result = number(ctx, value);
+    JS_FreeValue(ctx, value);
+    return result;
+}
+
+static unsigned array_length(JSContext *ctx, JSValueConst array, unsigned limit)
+{
+    JSValue value = JS_GetPropertyStr(ctx, array, "length");
+    uint32_t size = 0;
+    JS_ToUint32(ctx, &size, value);
+    JS_FreeValue(ctx, value);
+    return size < limit ? size : limit;
+}
+
+static bool string_is(JSContext *ctx, JSValueConst value, const char *expected)
+{
+    const char *text = JS_ToCString(ctx, value);
+    bool equal = text && strcmp(text, expected) == 0;
+    if (text) JS_FreeCString(ctx, text);
+    return equal;
+}
+
+static plutovg_color_t color(JSContext *ctx, JSValueConst value)
+{
+    if (JS_IsNumber(value)) {
+        uint32_t packed = 0;
+        JS_ToUint32(ctx, &packed, value);
+        const float scale = 1.0f / 255.0f;
+        return (plutovg_color_t){(packed >> 24) * scale, ((packed >> 16) & 255) * scale,
+            ((packed >> 8) & 255) * scale, (packed & 255) * scale};
+    }
+    const char *text = JS_ToCString(ctx, value);
+    plutovg_color_t result = {0, 0, 0, 1};
+    if (text) {
+        plutovg_color_parse(&result, text, -1);
+        JS_FreeCString(ctx, text);
+    }
+    return result;
+}
+
+static void set_paint(JSContext *ctx, JSValueConst paint)
+{
+    if (JS_IsString(paint) || JS_IsNumber(paint)) {
+        plutovg_color_t rgba = color(ctx, paint);
+        plutovg_canvas_set_color(canvas, &rgba);
+        return;
+    }
+    if (!JS_IsObject(paint)) {
+        plutovg_canvas_set_rgb(canvas, 0, 0, 0);
+        return;
+    }
+    JSValue kind = JS_GetPropertyStr(ctx, paint, "type");
+    JSValue points = JS_GetPropertyStr(ctx, paint, "points");
+    JSValue entries = JS_GetPropertyStr(ctx, paint, "stops");
+    plutovg_gradient_stop_t stops[32];
+    unsigned count = array_length(ctx, entries, 32);
+    for (unsigned i = 0; i < count; ++i) {
+        JSValue entry = JS_GetPropertyUint32(ctx, entries, i);
+        JSValue entry_color = JS_GetPropertyUint32(ctx, entry, 1);
+        stops[i].offset = number_at(ctx, entry, 0);
+        stops[i].color = color(ctx, entry_color);
+        JS_FreeValue(ctx, entry_color);
+        JS_FreeValue(ctx, entry);
+    }
+    float xy[6];
+    for (unsigned i = 0; i < 6; ++i) xy[i] = number_at(ctx, points, i);
+    if (!count) plutovg_canvas_set_rgba(canvas, 0, 0, 0, 0);
+    else if (number(ctx, kind) == 0) {
+        plutovg_canvas_set_linear_gradient(canvas, xy[0], xy[1], xy[2], xy[3],
+            PLUTOVG_SPREAD_METHOD_PAD, stops, count, NULL);
+    } else {
+        plutovg_canvas_set_radial_gradient(canvas, xy[3], xy[4], xy[5], xy[0], xy[1], xy[2],
+            PLUTOVG_SPREAD_METHOD_PAD, stops, count, NULL);
+    }
+    JS_FreeValue(ctx, entries);
+    JS_FreeValue(ctx, points);
+    JS_FreeValue(ctx, kind);
+}
+
+static void set_matrix(JSContext *ctx, JSValueConst array)
+{
+    float values[6];
+    for (unsigned i = 0; i < 6; ++i) values[i] = number_at(ctx, array, i);
+    plutovg_matrix_t matrix;
+    plutovg_matrix_init(&matrix, -values[1], values[0], -values[3], values[2], GAME_HEIGHT - values[5], values[4]);
+    plutovg_canvas_set_matrix(canvas, &matrix);
+}
+
+static bool load_path(JSContext *ctx, JSValueConst array, plutovg_path_t *output)
+{
+    size_t offset, bytes, element_size, size;
+    JSValue buffer = JS_GetTypedArrayBuffer(ctx, array, &offset, &bytes, &element_size);
+    if (JS_IsException(buffer)) return false;
+    const uint8_t *data = JS_GetArrayBuffer(ctx, &size, buffer);
+    if (!data || element_size != sizeof(double) || offset > size || bytes > size - offset) {
+        JS_FreeValue(ctx, buffer);
+        return false;
+    }
+    plutovg_path_reset(output);
+    const double *path = (const double *)(data + offset);
+    size_t count = bytes / sizeof(double);
+    static const size_t sizes[] = {2, 2, 4, 6, 0};
+    for (size_t i = 0; i < count;) {
+        double opcode = path[i++];
+        if (!(opcode >= 0 && opcode <= 4)) break;
+        unsigned op = (unsigned)opcode;
+        if (sizes[op] > count - i) break;
+        const double *p = path + i;
+        switch (op) {
+        case 0: plutovg_path_move_to(output, p[0], p[1]); break;
+        case 1: plutovg_path_line_to(output, p[0], p[1]); break;
+        case 2: plutovg_path_quad_to(output, p[0], p[1], p[2], p[3]); break;
+        case 3: plutovg_path_cubic_to(output, p[0], p[1], p[2], p[3], p[4], p[5]); break;
+        case 4: plutovg_path_close(output); break;
+        }
+        i += sizes[op];
+    }
+    JS_FreeValue(ctx, buffer);
+    return true;
+}
+
+static void free_retained_path(JSRuntime *rt, JSValue value)
+{
+    (void)rt;
+    plutovg_path_t *path = JS_GetOpaque(value, path_class);
+    if (path) plutovg_path_destroy(path);
+}
+
+static JSValue retain_path(JSContext *ctx, JSValueConst commands)
+{
+    JSRuntime *rt = JS_GetRuntime(ctx);
+    if (!path_class) JS_NewClassID(rt, &path_class);
+    if (!JS_IsRegisteredClass(rt, path_class)) {
+        const JSClassDef definition = {.class_name = "RetainedCanvasPath", .finalizer = free_retained_path};
+        if (JS_NewClass(rt, path_class, &definition) < 0) return JS_ThrowOutOfMemory(ctx);
+    }
+    plutovg_path_t *path = plutovg_path_create();
+    if (!path) return JS_ThrowOutOfMemory(ctx);
+    if (!load_path(ctx, commands, path)) { plutovg_path_destroy(path); return JS_EXCEPTION; }
+    JSValue result = JS_NewObjectClass(ctx, path_class);
+    if (JS_IsException(result)) plutovg_path_destroy(path);
+    else JS_SetOpaque(result, path);
+    return result;
+}
+
+static void stroke_style(JSContext *ctx, JSValueConst *args, unsigned options)
+{
+    unsigned join = (options >> 2) & 3u, cap = (options >> 4) & 3u;
+    plutovg_canvas_set_line_width(canvas, number(ctx, args[6]));
+    plutovg_canvas_set_line_join(canvas, join == 1 ? PLUTOVG_LINE_JOIN_ROUND
+        : join == 2 ? PLUTOVG_LINE_JOIN_BEVEL : PLUTOVG_LINE_JOIN_MITER);
+    plutovg_canvas_set_line_cap(canvas, cap == 1 ? PLUTOVG_LINE_CAP_ROUND
+        : cap == 2 ? PLUTOVG_LINE_CAP_SQUARE : PLUTOVG_LINE_CAP_BUTT);
+    plutovg_canvas_set_miter_limit(canvas, number(ctx, args[7]));
+    float dashes[32];
+    unsigned count = array_length(ctx, args[8], 32);
+    for (unsigned i = 0; i < count; ++i) dashes[i] = number_at(ctx, args[8], i);
+    plutovg_canvas_set_dash(canvas, number(ctx, args[9]), dashes, count);
+}
+
+static JSValue draw_text(JSContext *ctx, int op, JSValueConst *args)
+{
+    const char *text = JS_ToCString(ctx, args[1]);
+    if (!text) return JS_EXCEPTION;
+    float size = number(ctx, args[op == 9 ? 2 : 4]);
+    plutovg_canvas_set_font(canvas, font, size);
+    float width = plutovg_canvas_text_extents(canvas, text, -1, PLUTOVG_TEXT_ENCODING_UTF8, NULL);
+    if (op != 9 && size > 0) {
+        top_dirty = true;
+        float x = number(ctx, args[2]), y = number(ctx, args[3]);
+        if (string_is(ctx, args[5], "center")) x -= width / 2;
+        if (string_is(ctx, args[5], "end") || string_is(ctx, args[5], "right")) x -= width;
+        if (string_is(ctx, args[6], "middle")) y += size * 0.35f;
+        if (string_is(ctx, args[6], "top")) y += size * 0.8f;
+        set_matrix(ctx, args[7]);
+        set_paint(ctx, args[8]);
+        plutovg_canvas_set_opacity(canvas, number(ctx, args[9]));
+        plutovg_canvas_set_operator(canvas, PLUTOVG_OPERATOR_SRC_OVER);
+        if (op == 7) plutovg_canvas_fill_text(canvas, text, -1, PLUTOVG_TEXT_ENCODING_UTF8, x, y);
+        else {
+            plutovg_canvas_set_line_width(canvas, number(ctx, args[10]));
+            plutovg_canvas_stroke_text(canvas, text, -1, PLUTOVG_TEXT_ENCODING_UTF8, x, y);
+        }
+    }
+    JS_FreeCString(ctx, text);
+    return JS_NewFloat64(ctx, width);
+}
+
+JSValue renderer_draw(JSContext *ctx, JSValueConst this_value, int argc, JSValueConst *args)
+{
+    (void)this_value;
+    int32_t op;
+    if (!argc || JS_ToInt32(ctx, &op, args[0])) return JS_EXCEPTION;
+    switch (op) {
+    case 0: case 1: case 5: {
+        if (argc < (op == 1 ? 10 : 6)) return JS_ThrowTypeError(ctx, "invalid drawing arguments");
+        plutovg_path_t *path = path_class ? JS_GetOpaque(args[1], path_class) : NULL;
+        if (!path && !load_path(ctx, args[1], plutovg_canvas_get_path(canvas))) return JS_EXCEPTION;
+        unsigned options = (unsigned)number(ctx, args[5]);
+        set_matrix(ctx, args[2]);
+        plutovg_canvas_set_fill_rule(canvas, (options & 1)
+            ? PLUTOVG_FILL_RULE_EVEN_ODD : PLUTOVG_FILL_RULE_NON_ZERO);
+        if (op == 5) {
+            if (path) plutovg_canvas_clip_path(canvas, path);
+            else plutovg_canvas_clip(canvas);
+            break;
+        }
+        top_dirty = true;
+        set_paint(ctx, args[3]);
+        plutovg_canvas_set_opacity(canvas, number(ctx, args[4]));
+        plutovg_canvas_set_operator(canvas, (options & 2)
+            ? PLUTOVG_OPERATOR_DST_OUT : PLUTOVG_OPERATOR_SRC_OVER);
+        if (op == 0) {
+            if (path) plutovg_canvas_fill_path(canvas, path);
+            else plutovg_canvas_fill(canvas);
+        } else {
+            stroke_style(ctx, args, options);
+            if (path) plutovg_canvas_stroke_path(canvas, path);
+            else plutovg_canvas_stroke(canvas);
+        }
+        break;
+    }
+    case 2:
+        plutovg_canvas_save(canvas);
+        ++save_depth;
+        break;
+    case 3:
+        if (save_depth) { plutovg_canvas_restore(canvas); --save_depth; }
+        break;
+    case 4:
+        while (save_depth) { plutovg_canvas_restore(canvas); --save_depth; }
+        plutovg_canvas_new_path(canvas);
+        break;
+    case 6: {
+        if (argc < 2) return JS_ThrowTypeError(ctx, "missing clear color");
+        plutovg_color_t background = color(ctx, args[1]);
+        plutovg_surface_clear(surface, &background);
+        top_dirty = true;
+        break;
+    }
+    case 7: case 8: case 9:
+        if (argc < (op == 9 ? 3 : 11)) return JS_ThrowTypeError(ctx, "invalid text arguments");
+        return draw_text(ctx, op, args);
+    case 10:
+        if (argc < 9) return JS_ThrowTypeError(ctx, "invalid rectangle arguments");
+        set_matrix(ctx, args[5]);
+        set_paint(ctx, args[6]);
+        plutovg_canvas_set_opacity(canvas, number(ctx, args[7]));
+        plutovg_canvas_set_operator(canvas, number(ctx, args[8]) == 2
+            ? PLUTOVG_OPERATOR_DST_OUT : PLUTOVG_OPERATOR_SRC_OVER);
+        plutovg_canvas_fill_rect(canvas, number(ctx, args[1]), number(ctx, args[2]),
+            number(ctx, args[3]), number(ctx, args[4]));
+        top_dirty = true;
+        break;
+    case 11: {
+        if (argc < 2) return JS_ThrowTypeError(ctx, "invalid color argument");
+        const plutovg_color_t rgba = color(ctx, args[1]);
+        const uint32_t packed = (uint32_t)roundf(rgba.r * 255) << 24 | (uint32_t)roundf(rgba.g * 255) << 16
+            | (uint32_t)roundf(rgba.b * 255) << 8 | (uint32_t)roundf(rgba.a * 255);
+        return JS_NewUint32(ctx, packed);
+    }
+    case 12:
+        if (argc < 2) return JS_ThrowTypeError(ctx, "missing path commands");
+        return retain_path(ctx, args[1]);
+    }
+    return JS_UNDEFINED;
+}

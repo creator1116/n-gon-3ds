@@ -1,0 +1,289 @@
+#include <3ds.h>
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+
+#include "quickjs.h"
+#include "renderer.h"
+
+#define SAVE_DIRECTORY "sdmc:/3ds/n-gon"
+#define SAVE_FILE SAVE_DIRECTORY "/save.json"
+#define TEMP_SAVE SAVE_DIRECTORY "/save.tmp"
+#define SCRIPT_LIMIT (12 * 1024 * 1024)
+#define SAVE_LIMIT (2 * 1024 * 1024)
+
+u32 __stacksize__ = 1024 * 1024;
+static u64 clock_start;
+
+static char *read_file(const char *path, size_t limit, size_t *length)
+{
+    FILE *file = fopen(path, "rb");
+    if (!file) return NULL;
+    char *contents = NULL;
+    if (fseek(file, 0, SEEK_END) == 0) {
+        long end = ftell(file);
+        if (end >= 0 && (unsigned long)end <= limit && fseek(file, 0, SEEK_SET) == 0) {
+            contents = malloc((size_t)end + 1);
+            if (contents && fread(contents, 1, (size_t)end, file) == (size_t)end) {
+                *length = (size_t)end;
+                contents[*length] = '\0';
+            } else {
+                free(contents);
+                contents = NULL;
+            }
+        }
+    }
+    fclose(file);
+    return contents;
+}
+
+static JSValue run_script(JSContext *ctx, const char *filename)
+{
+    char path[256];
+    int count = snprintf(path, sizeof(path), "romfs:/%s", filename);
+    if (count < 0 || (size_t)count >= sizeof(path)) return JS_ThrowRangeError(ctx, "script name too long");
+    size_t length;
+    char *contents = read_file(path, SCRIPT_LIMIT, &length);
+    if (!contents) return JS_ThrowReferenceError(ctx, "could not read %s", filename);
+    JSValue result = JS_Eval(ctx, contents, length, filename, JS_EVAL_TYPE_GLOBAL);
+    free(contents);
+    return result;
+}
+
+static JSValue load_script(JSContext *ctx, JSValueConst self, int argc, JSValueConst *args)
+{
+    (void)self;
+    if (!argc) return JS_ThrowTypeError(ctx, "missing script path");
+    const char *filename = JS_ToCString(ctx, args[0]);
+    if (!filename) return JS_EXCEPTION;
+    bool from_romfs = (!strncmp(filename, "js/", 3) || !strncmp(filename, "lib/", 4))
+        && !strstr(filename, "..") && !strchr(filename, ':') && !strchr(filename, '\\');
+    JSValue result = from_romfs ? run_script(ctx, filename)
+        : JS_ThrowReferenceError(ctx, "script is outside the game's ROMFS: %s", filename);
+    JS_FreeCString(ctx, filename);
+    return result;
+}
+
+static JSValue clock_ms(JSContext *ctx, JSValueConst self, int argc, JSValueConst *args)
+{
+    (void)self; (void)argc; (void)args;
+    return JS_NewFloat64(ctx, (double)(svcGetSystemTick() - clock_start) * (1000.0 / SYSCLOCK_ARM11));
+}
+
+static JSValue read_save(JSContext *ctx, JSValueConst self, int argc, JSValueConst *args)
+{
+    (void)self; (void)argc; (void)args;
+    size_t length;
+    char *contents = read_file(SAVE_FILE, SAVE_LIMIT, &length);
+    if (!contents) return JS_NULL;
+    JSValue value = JS_NewStringLen(ctx, contents, length);
+    free(contents);
+    return value;
+}
+
+static JSValue write_save(JSContext *ctx, JSValueConst self, int argc, JSValueConst *args)
+{
+    (void)self;
+    if (!argc) return JS_FALSE;
+    size_t length;
+    const char *data = JS_ToCStringLen(ctx, &length, args[0]);
+    if (!data) return JS_EXCEPTION;
+    mkdir("sdmc:/3ds", 0777);
+    mkdir(SAVE_DIRECTORY, 0777);
+    FILE *file = length <= SAVE_LIMIT ? fopen(TEMP_SAVE, "wb") : NULL;
+    bool ok = false;
+    if (file) {
+        ok = fwrite(data, 1, length, file) == length;
+        if (fclose(file) != 0) ok = false;
+        if (ok) ok = rename(TEMP_SAVE, SAVE_FILE) == 0;
+        if (!ok) remove(TEMP_SAVE);
+    }
+    JS_FreeCString(ctx, data);
+    return JS_NewBool(ctx, ok);
+}
+
+static JSValue show_hud(JSContext *ctx, JSValueConst self, int argc, JSValueConst *args)
+{
+    (void)self;
+    if (argc) {
+        const char *text = JS_ToCString(ctx, args[0]);
+        if (!text) return JS_EXCEPTION;
+        renderer_set_hud(text);
+        JS_FreeCString(ctx, text);
+    }
+    return JS_UNDEFINED;
+}
+
+static void print_value(JSContext *ctx, JSValueConst value)
+{
+    const char *text = JS_ToCString(ctx, value);
+    if (text) {
+        printf("%s\n", text);
+        JS_FreeCString(ctx, text);
+    }
+}
+
+static JSValue quiet_log(JSContext *ctx, JSValueConst self, int argc, JSValueConst *args)
+{
+    (void)ctx; (void)self; (void)argc; (void)args;
+    return JS_UNDEFINED;
+}
+
+static JSValue log_error(JSContext *ctx, JSValueConst self, int argc, JSValueConst *args)
+{
+    (void)self;
+    if (argc) print_value(ctx, args[0]);
+    return JS_UNDEFINED;
+}
+
+static bool report_result(JSContext *ctx, JSValue value)
+{
+    bool success = !JS_IsException(value);
+    if (!success) {
+        JSValue error = JS_GetException(ctx);
+        JSValue stack = JS_GetPropertyStr(ctx, error, "stack");
+        consoleClear();
+        print_value(ctx, error);
+        if (JS_IsString(stack)) print_value(ctx, stack);
+        JS_FreeValue(ctx, stack);
+        JS_FreeValue(ctx, error);
+    }
+    JS_FreeValue(ctx, value);
+    return success;
+}
+
+static bool run_jobs(JSRuntime *runtime)
+{
+    JSContext *ctx;
+    int result;
+    while ((result = JS_ExecutePendingJob(runtime, &ctx)) > 0) {}
+    return result >= 0 || report_result(ctx, JS_EXCEPTION);
+}
+
+static void add_function(JSContext *ctx, JSValueConst object, const char *name,
+    JSCFunction *function, int parameters)
+{
+    JS_SetPropertyStr(ctx, object, name, JS_NewCFunction(ctx, function, name, parameters));
+}
+
+static bool setup_game(JSContext *ctx, JSValueConst global)
+{
+    add_function(ctx, global, "__clock", clock_ms, 0);
+    add_function(ctx, global, "__loadScript", load_script, 1);
+    add_function(ctx, global, "__readSave", read_save, 0);
+    add_function(ctx, global, "__writeSave", write_save, 1);
+    add_function(ctx, global, "__drawing", renderer_draw, 0);
+    add_function(ctx, global, "__hud", show_hud, 1);
+    JSValue console = JS_NewObject(ctx);
+    add_function(ctx, console, "log", quiet_log, 1);
+    add_function(ctx, console, "info", quiet_log, 1);
+    add_function(ctx, console, "warn", quiet_log, 1);
+    add_function(ctx, console, "error", log_error, 1);
+    JS_SetPropertyStr(ctx, global, "console", console);
+
+    const char *scripts[] = {"runtime/browser.js", "runtime/canvas.js", "runtime/game.js"};
+    for (unsigned i = 0; i < sizeof(scripts) / sizeof(scripts[0]); ++i) {
+        if (!report_result(ctx, run_script(ctx, scripts[i]))) return false;
+    }
+
+    size_t length;
+    char *html = read_file("romfs:/index.html", SCRIPT_LIMIT, &length);
+    if (!html) { puts("Could not open index.html in ROMFS."); return false; }
+    JSValue arg = JS_NewStringLen(ctx, html, length);
+    free(html);
+    JSValue boot = JS_GetPropertyStr(ctx, global, "bootGame");
+    bool success = report_result(ctx, JS_Call(ctx, boot, JS_UNDEFINED, 1, &arg));
+    JS_FreeValue(ctx, boot);
+    JS_FreeValue(ctx, arg);
+    return success;
+}
+
+static unsigned game_buttons(u32 hardware)
+{
+    static const u32 keys[] = {KEY_A, KEY_B, KEY_X, KEY_Y, KEY_START, KEY_SELECT, KEY_L,
+        KEY_R, KEY_ZL, KEY_ZR, KEY_DUP, KEY_DDOWN, KEY_DLEFT, KEY_DRIGHT};
+    unsigned result = 0;
+    for (unsigned i = 0; i < sizeof(keys) / sizeof(keys[0]); ++i) {
+        if (hardware & keys[i]) result |= 1u << i;
+    }
+    return result;
+}
+
+int main(void)
+{
+    gfxInit(GSP_RGB565_OES, GSP_RGB565_OES, false);
+    consoleInit(GFX_BOTTOM, NULL);
+    clock_start = svcGetSystemTick();
+    bool new_model = false;
+    APT_CheckNew3DS(&new_model);
+    if (new_model) osSetSpeedupEnable(true);
+    bool extended_input = new_model && R_SUCCEEDED(irrstInit());
+    bool romfs_ready = R_SUCCEEDED(romfsInit());
+    bool graphics_ready = romfs_ready && renderer_init("romfs:/Abel-Regular.ttf");
+    JSRuntime *runtime = graphics_ready ? JS_NewRuntime() : NULL;
+    if (runtime) {
+        JS_SetMaxStackSize(runtime, 768 * 1024);
+        JS_SetMemoryLimit(runtime, 56 * 1024 * 1024);
+    }
+    JSContext *ctx = runtime ? JS_NewContext(runtime) : NULL;
+    JSValue global = ctx ? JS_GetGlobalObject(ctx) : JS_UNDEFINED;
+    puts("Loading n-gon...");
+    if (!romfs_ready) puts("Could not mount game ROMFS.");
+    else if (!graphics_ready) puts("Could not initialize the 2D renderer and font.");
+    else if (!ctx) puts("Could not initialize QuickJS.");
+    bool playing = ctx && setup_game(ctx, global) && run_jobs(runtime);
+    JSValue frame = playing ? JS_GetPropertyStr(ctx, global, "gameFrame") : JS_UNDEFINED;
+    if (!playing) puts("START + SELECT to exit.");
+
+    const u32 exit_keys = KEY_START | KEY_SELECT;
+    bool show_console = true;
+    bool presented = false;
+    while (aptMainLoop()) {
+        hidScanInput();
+        u32 held = hidKeysHeld();
+        u32 pressed = hidKeysDown();
+        if ((held & exit_keys) == exit_keys) break;
+        if (playing) {
+            circlePosition circle = {0}, stick = {0};
+            touchPosition touch = {0};
+            hidCircleRead(&circle);
+            if (extended_input) hidCstickRead(&stick);
+            if (pressed & KEY_TOUCH) hidTouchRead(&touch);
+            JSValue args[] = {JS_NewInt32(ctx, game_buttons(held)),
+                JS_NewInt32(ctx, game_buttons(pressed)), JS_NewInt32(ctx, circle.dx),
+                JS_NewInt32(ctx, circle.dy), JS_NewInt32(ctx, stick.dx), JS_NewInt32(ctx, stick.dy),
+                JS_NewInt32(ctx, pressed & KEY_TOUCH ? touch.py : -1), JS_NewBool(ctx, presented)};
+            playing = report_result(ctx, JS_Call(ctx, frame, JS_UNDEFINED, 8, args)) && run_jobs(runtime);
+            if (!playing) { puts("START + SELECT to exit."); show_console = true; }
+        }
+        uint16_t *top = (uint16_t *)gfxGetFramebuffer(GFX_TOP, GFX_LEFT, NULL, NULL);
+        presented = graphics_ready && renderer_copy_to_screen(top);
+        if (presented) {
+            GSPGPU_FlushDataCache(top, GAME_WIDTH * GAME_HEIGHT * sizeof(*top));
+            gfxScreenSwapBuffers(GFX_TOP, false);
+        }
+        uint16_t *bottom = (uint16_t *)gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, NULL, NULL);
+        if ((playing && renderer_copy_hud(bottom)) || show_console) {
+            GSPGPU_FlushDataCache(bottom, HUD_WIDTH * GAME_HEIGHT * sizeof(*bottom));
+            show_console = false;
+        }
+        gspWaitForVBlank();
+    }
+
+    if (ctx) {
+        JSValue flush = JS_GetPropertyStr(ctx, global, "flushSave");
+        if (JS_IsFunction(ctx, flush)) report_result(ctx, JS_Call(ctx, flush, JS_UNDEFINED, 0, NULL));
+        JS_FreeValue(ctx, flush);
+        JS_FreeValue(ctx, frame);
+        JS_FreeValue(ctx, global);
+        JS_FreeContext(ctx);
+    }
+    if (runtime) JS_FreeRuntime(runtime);
+    renderer_destroy();
+    if (romfs_ready) romfsExit();
+    if (extended_input) irrstExit();
+    gfxExit();
+    return 0;
+}
