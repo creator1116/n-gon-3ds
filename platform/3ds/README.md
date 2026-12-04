@@ -42,11 +42,13 @@ The desktop smoke tests run with `node platform/3ds/smoke.mjs` and `node platfor
 
 Normal gameplay uses the original Matter.js step of 1/60 second. The top screen draws every second simulation tick for a 30 FPS target. The bottom screen displays the measured tick and presentation rates. A stalled frame can process up to three simulation ticks before returning to display and input.
 
-The port filters off-screen drawing, reuses packed paths and gradients, and uses flat fills for moving blocks. Both screens use RGB565. The runtime uploads a screen only when its pixels change. Native kernels batch body integration, reject collision masks before generating contacts, and accelerate the position and velocity solvers while retaining the bundled Matter.js simulation. Ray queries skip temporary body construction when every object is outside the ray's bounds. Weapon HUD updates use indexed element IDs.
+The port filters off-screen drawing, reuses packed paths and gradients, and uses flat fills for moving blocks. Both screens use RGB565. The runtime uploads a screen only when its pixels change. Native kernels batch body integration, force clearing, and constraint warm-up, and accelerate the position and velocity solvers while retaining the bundled Matter.js simulation. The collision sweep skips fixed-body pairs and reads collision filters only after bounds overlap. Ray queries skip temporary body construction when every object is outside the ray's bounds. Weapon HUD updates use indexed element IDs.
 
 ### Azahar
 
 Use New 3DS mode and set **CPU Clock Speed** to **300%** when testing with Azahar 2127.1. That release ignores the homebrew CPU speedup request. The setting approximates the New 3DS CPU clock and leaves the emulated game speed limit at 100%. Compare the game's bottom-screen TPS and FPS with the emulator's speed percentage.
+
+The idle headroom test schedules 72 ticks per guest second and keeps the display target at 30 FPS. The playable build retains its 60 TPS cap and 1/60-second physics step.
 
 ## Current scope
 

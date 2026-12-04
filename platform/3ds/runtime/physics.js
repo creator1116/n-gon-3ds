@@ -23,6 +23,9 @@ function installNativePhysics() {
     installNativeSolvers();
     installNativeQueries();
     const constraint = Matter.Constraint;
+    const wakeBody = body => Matter.Sleeping.set(body, false);
+    constraint.preSolveAll = bodies => __warmMatterConstraints(bodies);
+    constraint.postSolveAll = bodies => __warmMatterConstraints(bodies, constraint._warming, wakeBody);
     const originalJoint = constraint.solve;
     constraint.solve = (joint, timeScale) => {
         if (!__solveMatterJoint(joint, timeScale, constraint._minLength, constraint._torqueDampen)) originalJoint(joint, timeScale);
@@ -64,6 +67,7 @@ function installNativePhysics() {
     }
 
     const originalBodiesUpdate = Matter.Engine._bodiesUpdate;
+    Matter.Engine._bodiesClearForces = __clearMatterForces;
     Matter.Body.update = __integrateMatterBody;
     Matter.Engine._bodiesUpdate = function(bodies, delta, timeScale, correction, bounds) {
         if (Matter.Body.update === __integrateMatterBody) __integrateMatterBodies(bodies, delta, timeScale, correction);

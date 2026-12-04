@@ -63,6 +63,9 @@ typedef struct {
 
 static double number(JSContext *ctx, JSValueConst value)
 {
+    const int tag = JS_VALUE_GET_TAG(value);
+    if (tag == JS_TAG_INT) return JS_VALUE_GET_INT(value);
+    if (JS_TAG_IS_FLOAT64(tag)) return JS_VALUE_GET_FLOAT64(value);
     double result = NAN;
     JS_ToFloat64(ctx, &result, value);
     return result;
@@ -207,12 +210,12 @@ static void transform_vertices(JSContext *ctx, JSValueConst vertices, JSValueCon
     update_bounds(ctx, bounds, min, max, velocity ? *velocity : (Point){0, 0}, velocity != NULL);
 }
 
-static void move_shape(JSContext *ctx, JSValueConst part, Point velocity, Point origin,
+static void move_shape(JSContext *ctx, JSValueConst part, Point movement, Point velocity, Point origin,
     double cosine, double sine, bool turn)
 {
     JSValue vertices = JS_GetProperty(ctx, part, solver_atoms[VERTICES]);
     JSValue bounds = JS_GetProperty(ctx, part, solver_atoms[BOUNDS]);
-    transform_vertices(ctx, vertices, bounds, velocity, true, &velocity, origin, cosine, sine, turn);
+    transform_vertices(ctx, vertices, bounds, movement, true, &velocity, origin, cosine, sine, turn);
     JS_FreeValue(ctx, vertices);
     JS_FreeValue(ctx, bounds);
     if (turn) {
@@ -357,6 +360,35 @@ static void write_number(JSContext *ctx, JSValueConst body, enum SolverField fie
     JS_SetProperty(ctx, body, solver_atoms[field], JS_NewFloat64(ctx, value));
 }
 
+static void move_parts(JSContext *ctx, JSValueConst body, Point movement, Point velocity,
+    Point origin, double spin)
+{
+    const bool turn = spin != 0;
+    const double cosine = turn ? cos(spin) : 1;
+    const double sine = turn ? sin(spin) : 0;
+    JSValue parts = JS_GetProperty(ctx, body, solver_atoms[PARTS]);
+    const uint32_t count = count_values(ctx, parts);
+    for (uint32_t i = 0; i < count; ++i) {
+        JSValue part = JS_GetPropertyUint32(ctx, parts, i);
+        move_shape(ctx, part, movement, velocity, origin, cosine, sine, turn);
+        if (i > 0) {
+            JSValue position = JS_GetProperty(ctx, part, solver_atoms[POSITION]);
+            Point center = read_point(ctx, position);
+            center.x += movement.x;
+            center.y += movement.y;
+            if (turn) {
+                center = rotate((Point){center.x - origin.x, center.y - origin.y}, cosine, sine);
+                center.x += origin.x;
+                center.y += origin.y;
+            }
+            write_point(ctx, position, center);
+            JS_FreeValue(ctx, position);
+        }
+        JS_FreeValue(ctx, part);
+    }
+    JS_FreeValue(ctx, parts);
+}
+
 static void integrate_body(JSContext *ctx, JSValueConst body, double delta, double time_scale, double correction)
 {
     JSValue position = JS_GetProperty(ctx, body, solver_atoms[POSITION]);
@@ -390,30 +422,7 @@ static void integrate_body(JSContext *ctx, JSValueConst body, double delta, doub
     JS_FreeValue(ctx, previous);
     JS_FreeValue(ctx, velocity);
 
-    const bool turn = spin != 0;
-    const double cosine = turn ? cos(spin) : 1;
-    const double sine = turn ? sin(spin) : 0;
-    JSValue parts = JS_GetProperty(ctx, body, solver_atoms[PARTS]);
-    const uint32_t count = count_values(ctx, parts);
-    for (uint32_t i = 0; i < count; ++i) {
-        JSValue part = JS_GetPropertyUint32(ctx, parts, i);
-        move_shape(ctx, part, movement, origin, cosine, sine, turn);
-        if (i > 0) {
-            JSValue position = JS_GetProperty(ctx, part, solver_atoms[POSITION]);
-            Point center = read_point(ctx, position);
-            center.x += movement.x;
-            center.y += movement.y;
-            if (turn) {
-                center = rotate((Point){center.x - origin.x, center.y - origin.y}, cosine, sine);
-                center.x += origin.x;
-                center.y += origin.y;
-            }
-            write_point(ctx, position, center);
-            JS_FreeValue(ctx, position);
-        }
-        JS_FreeValue(ctx, part);
-    }
-    JS_FreeValue(ctx, parts);
+    move_parts(ctx, body, movement, movement, origin, spin);
 }
 
 static JSValue body_update(JSContext *ctx, JSValueConst self, int argc, JSValueConst *args)
@@ -437,6 +446,22 @@ static JSValue bodies_update(JSContext *ctx, JSValueConst self, int argc, JSValu
         if (!solver_flag(ctx, body, STATIC) && !solver_flag(ctx, body, SLEEPING)) {
             integrate_body(ctx, body, delta, time_scale, correction);
         }
+        JS_FreeValue(ctx, body);
+    }
+    return JS_UNDEFINED;
+}
+
+static JSValue clear_forces(JSContext *ctx, JSValueConst self, int argc, JSValueConst *args)
+{
+    (void)self;
+    if (!argc) return JS_ThrowTypeError(ctx, "missing Matter.js bodies");
+    const uint32_t count = count_values(ctx, args[0]);
+    for (uint32_t i = 0; i < count; ++i) {
+        JSValue body = JS_GetPropertyUint32(ctx, args[0], i);
+        JSValue force = JS_GetProperty(ctx, body, solver_atoms[FORCE]);
+        write_point(ctx, force, (Point){0, 0});
+        write_number(ctx, body, TORQUE, 0);
+        JS_FreeValue(ctx, force);
         JS_FreeValue(ctx, body);
     }
     return JS_UNDEFINED;
@@ -787,7 +812,7 @@ typedef struct {
     Point min, max;
     uint32_t original_index, category, mask;
     double group;
-    bool fixed;
+    bool fixed, filter_loaded;
 } SweepBody;
 
 static uint32_t collision_bits(JSContext *ctx, JSValueConst filter, enum SolverField field)
@@ -799,8 +824,21 @@ static uint32_t collision_bits(JSContext *ctx, JSValueConst filter, enum SolverF
     return bits;
 }
 
-static bool collision_enabled(const SweepBody *a, const SweepBody *b)
+static void load_collision_filter(JSContext *ctx, SweepBody *body)
 {
+    if (body->filter_loaded) return;
+    JSValue filter = JS_GetProperty(ctx, body->object, solver_atoms[COLLISION_FILTER]);
+    body->group = read_number(ctx, filter, solver_atoms[GROUP]);
+    body->category = collision_bits(ctx, filter, CATEGORY);
+    body->mask = collision_bits(ctx, filter, MASK);
+    body->filter_loaded = true;
+    JS_FreeValue(ctx, filter);
+}
+
+static bool collision_enabled(JSContext *ctx, SweepBody *a, SweepBody *b)
+{
+    load_collision_filter(ctx, a);
+    load_collision_filter(ctx, b);
     if (a->group == b->group && a->group != 0) return a->group > 0;
     return (a->mask & b->category) && (b->mask & a->category);
 }
@@ -811,7 +849,8 @@ static JSValue broadphase(JSContext *ctx, JSValueConst self, int argc, JSValueCo
     if (argc < 1) return JS_ThrowTypeError(ctx, "missing Matter.js detector bodies");
     const uint32_t count = count_values(ctx, args[0]);
     const bool filter_pairs = argc > 1 && JS_ToBool(ctx, args[1]) > 0;
-    if (count > 1024) return JS_UNDEFINED;
+    enum { max_sweep_bodies = 1024 };
+    if (count > max_sweep_bodies) return JS_UNDEFINED;
     SweepBody local[128];
     SweepBody *bodies = count <= 128 ? local : js_malloc(ctx, count * sizeof(*bodies));
     if (!bodies) return JS_EXCEPTION;
@@ -822,13 +861,6 @@ static JSValue broadphase(JSContext *ctx, JSValueConst self, int argc, JSValueCo
         JSValue max = JS_GetProperty(ctx, bounds, max_atom);
         bodies[i] = (SweepBody){.object = object, .min = read_point(ctx, min), .max = read_point(ctx, max),
             .original_index = i, .fixed = solver_flag(ctx, object, STATIC) || solver_flag(ctx, object, SLEEPING)};
-        if (filter_pairs) {
-            JSValue filter = JS_GetProperty(ctx, object, solver_atoms[COLLISION_FILTER]);
-            bodies[i].group = read_number(ctx, filter, solver_atoms[GROUP]);
-            bodies[i].category = collision_bits(ctx, filter, CATEGORY);
-            bodies[i].mask = collision_bits(ctx, filter, MASK);
-            JS_FreeValue(ctx, filter);
-        }
         JS_FreeValue(ctx, min);
         JS_FreeValue(ctx, max);
         JS_FreeValue(ctx, bounds);
@@ -840,17 +872,23 @@ static JSValue broadphase(JSContext *ctx, JSValueConst self, int argc, JSValueCo
         for (; j > 0 && bodies[j - 1].min.x > body.min.x; --j) bodies[j] = bodies[j - 1];
         bodies[j] = body;
     }
+    // Fixed bodies collide only with moving ones. Skip fixed runs in X order
+    // so the engine still receives every contact in the original order.
+    uint16_t next_moving[max_sweep_bodies + 1];
+    next_moving[count] = count;
+    for (uint32_t i = count; i > 0; --i) next_moving[i - 1] = bodies[i - 1].fixed ? next_moving[i] : i - 1;
     JSValue result = JS_NewArray(ctx);
     if (!JS_IsException(result)) {
         uint32_t pairs = 0;
         for (uint32_t i = 0; i < count; ++i) {
-            const SweepBody *a = &bodies[i];
+            SweepBody *a = &bodies[i];
             if (a->original_index != i) JS_SetPropertyUint32(ctx, args[0], i, JS_DupValue(ctx, a->object));
-            for (uint32_t j = i + 1; j < count; ++j) {
-                const SweepBody *b = &bodies[j];
+            for (uint32_t j = a->fixed ? next_moving[i + 1] : i + 1; j < count;
+                j = a->fixed ? next_moving[j + 1] : j + 1) {
+                SweepBody *b = &bodies[j];
                 if (b->min.x > a->max.x) break;
-                if (a->max.y < b->min.y || a->min.y > b->max.y || (a->fixed && b->fixed) ||
-                    (filter_pairs && !collision_enabled(a, b))) continue;
+                if (a->max.y < b->min.y || a->min.y > b->max.y ||
+                    (filter_pairs && !collision_enabled(ctx, a, b))) continue;
                 JS_SetPropertyUint32(ctx, result, pairs++, JS_DupValue(ctx, a->object));
                 JS_SetPropertyUint32(ctx, result, pairs++, JS_DupValue(ctx, b->object));
             }
@@ -968,6 +1006,47 @@ static void shift_point(JSContext *ctx, JSValueConst object, enum SolverField fi
     JS_FreeValue(ctx, vector);
 }
 
+static JSValue warm_constraints(JSContext *ctx, JSValueConst self, int argc, JSValueConst *args)
+{
+    (void)self;
+    if (!argc) return JS_ThrowTypeError(ctx, "missing Matter.js constraint bodies");
+    const uint32_t count = count_values(ctx, args[0]);
+    const bool finish = argc >= 3;
+    const double warming = finish ? number(ctx, args[1]) : 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        JSValue body = JS_GetPropertyUint32(ctx, args[0], i);
+        if (!solver_flag(ctx, body, STATIC)) {
+            JSValue impulse = JS_GetProperty(ctx, body, solver_atoms[CONSTRAINT_IMPULSE]);
+            Point movement = read_point(ctx, impulse);
+            double spin = read_number(ctx, impulse, solver_atoms[ANGLE]);
+            if (movement.x != 0 || movement.y != 0 || spin != 0) {
+                if (finish) {
+                    // Sleeping.set owns sleep counters and sleepEnd notifications.
+                    JSValue woke = JS_Call(ctx, args[2], JS_UNDEFINED, 1, &body);
+                    if (JS_IsException(woke)) {
+                        JS_FreeValue(ctx, impulse);
+                        JS_FreeValue(ctx, body);
+                        return woke;
+                    }
+                    JS_FreeValue(ctx, woke);
+                    movement = read_point(ctx, impulse);
+                    spin = read_number(ctx, impulse, solver_atoms[ANGLE]);
+                    move_parts(ctx, body, movement, solver_point(ctx, body, VELOCITY),
+                        solver_point(ctx, body, POSITION), spin);
+                    write_number(ctx, impulse, ANGLE, spin * warming);
+                    write_point(ctx, impulse, (Point){movement.x * warming, movement.y * warming});
+                } else {
+                    shift_point(ctx, body, POSITION, movement);
+                    write_number(ctx, body, ANGLE, read_number(ctx, body, solver_atoms[ANGLE]) + spin);
+                }
+            }
+            JS_FreeValue(ctx, impulse);
+        }
+        JS_FreeValue(ctx, body);
+    }
+    return JS_UNDEFINED;
+}
+
 static JSValue finish_positions(JSContext *ctx, JSValueConst self, int argc, JSValueConst *args)
 {
     (void)self;
@@ -1016,6 +1095,8 @@ void physics_install(JSContext *ctx, JSValueConst global)
     for (unsigned i = 0; i < FIELD_COUNT; ++i) solver_atoms[i] = JS_NewAtom(ctx, solver_names[i]);
     JS_SetPropertyStr(ctx, global, "__integrateMatterBody", JS_NewCFunction(ctx, body_update, "__integrateMatterBody", 4));
     JS_SetPropertyStr(ctx, global, "__integrateMatterBodies", JS_NewCFunction(ctx, bodies_update, "__integrateMatterBodies", 4));
+    JS_SetPropertyStr(ctx, global, "__clearMatterForces", JS_NewCFunction(ctx, clear_forces, "__clearMatterForces", 1));
+    JS_SetPropertyStr(ctx, global, "__warmMatterConstraints", JS_NewCFunction(ctx, warm_constraints, "__warmMatterConstraints", 3));
     JS_SetPropertyStr(ctx, global, "__solveMatterJoint", JS_NewCFunction(ctx, solve_joint, "__solveMatterJoint", 4));
     JS_SetPropertyStr(ctx, global, "__updateMatterBounds", JS_NewCFunction(ctx, bounds_only, "__updateMatterBounds", 3));
     JS_SetPropertyStr(ctx, global, "__overlapMatterAxes", JS_NewCFunction(ctx, overlap_axes, "__overlapMatterAxes", 4));
