@@ -6,11 +6,18 @@ const root = new URL("../../", import.meta.url);
 const runtime = new URL("runtime/", import.meta.url);
 let time = 0;
 let hud = "";
+let exportedCheckpoint = null;
+let importedLevel = null;
+let savedSettings = {};
 const operations = new Map();
 const sandbox = vm.createContext({
     __clock: () => time,
     __readSave: () => "{}",
-    __writeSave: () => true,
+    __writeSave: text => { savedSettings = JSON.parse(text); return true; },
+    __readCheckpoint: () => exportedCheckpoint,
+    __writeCheckpoint: value => { exportedCheckpoint = value; return true; },
+    __readLocalLevel: () => importedLevel,
+    __inputText: () => "1942",
     __loadScript: filename => run(readFileSync(new URL(filename, root), "utf8"), filename),
     __drawing: code => operations.set(code, (operations.get(code) || 0) + 1) && 0,
     __hud: value => { hud = value; },
@@ -18,7 +25,7 @@ const sandbox = vm.createContext({
 });
 const run = (source, filename) => vm.runInContext(source, sandbox, { filename });
 const evaluate = source => run(source, "smoke-test");
-for (const file of ["browser.js", "canvas.js", "physics.js", "game.js"]) run(readFileSync(new URL(file, runtime), "utf8"), file);
+for (const file of ["browser.js", "canvas.js", "physics.js", "menu.js", "game.js"]) run(readFileSync(new URL(file, runtime), "utf8"), file);
 assert.equal(evaluate(`(() => {
     const path = new Path2D();
     path.moveTo(0, 0);
@@ -30,6 +37,8 @@ assert.equal(evaluate(`(() => {
 })()`), "98,4,0,2,3,4");
 sandbox.html = readFileSync(new URL("index.html", root), "utf8");
 evaluate("bootGame(html)");
+assert.equal(evaluate("localSettings.isAllowed"), true);
+evaluate("document.getElementById('seed').value = '1942'");
 assert.equal(evaluate(`(() => {
     const tree = document.createElement("div");
     tree.innerHTML = '<span id="0">first</span><span id="0">second</span>';
@@ -42,9 +51,9 @@ assert.equal(evaluate(`(() => {
     tree.remove();
     return [updated, next, document.getElementById(0) === null].join(",");
 })()`), "ammo - 36,second,true");
-async function frame(held = 0, pressed = 0, moveX = 0) {
+async function frame(held = 0, pressed = 0, moveX = 0, touchY = -1) {
     time += 1000 / 60;
-    evaluate(`gameFrame(${held}, ${pressed}, ${moveX}, 0, 0, 0)`);
+    evaluate(`gameFrame(${held}, ${pressed}, ${moveX}, 0, 0, 0, ${touchY})`);
     await Promise.resolve();
 }
 await frame();
@@ -55,6 +64,7 @@ for (let i = 0; i < 24; i++) await frame();
 assert.equal(evaluate("simulation.onTitlePage"), false);
 assert.equal(evaluate("simulation.isTraining"), tutorial);
 assert.ok(evaluate("simulation.cycle") >= 15);
+if (tutorial) assert.match(hud, /Circle Pad left and Circle Pad\s+right/);
 const startCycle = evaluate("simulation.cycle");
 const startDraws = operations.get(6);
 for (let i = 0; i < 180; i++) await frame();
@@ -75,3 +85,162 @@ assert.match(hud, /Paused/);
 await frame(0, 16);
 assert.equal(evaluate("simulation.paused"), false);
 console.log(`${tutorial ? "Tutorial" : "New run"} passed 180 simulation ticks and 90 draws over 3 seconds, movement and pause.`);
+
+async function select(label) {
+    const index = evaluate(`activeMenu().items.findIndex(item => item.label.includes(${JSON.stringify(label)}))`);
+    assert.notEqual(index, -1, `missing menu entry: ${label} in ${hud}`);
+    for (let i = 0; i < 120 && evaluate("menuFocus") !== index; ++i) {
+        await frame(0, evaluate("menuFocus") > index ? 1024 : 2048);
+    }
+    assert.equal(evaluate("menuFocus"), index);
+    await frame(0, 1);
+}
+
+async function settle(frames = 24) {
+    for (let i = 0; i < frames; ++i) await frame();
+}
+
+if (!tutorial) {
+    const initial = evaluate("simulation.difficultyOptions.isHalfDamage");
+    evaluate(`(() => {
+        const pickup = powerUp.find(item => item.name === "difficulty");
+        if (!pickup) throw new Error("The initial level did not spawn a difficulty pickup");
+        Matter.Body.setPosition(pickup, m.pos);
+        pickup.cycle = 100;
+        m.grabPowerUpEasy();
+    })()`);
+    await frame();
+    assert.equal(evaluate("simulation.isChoosing && simulation.paused"), true);
+    assert.match(hud, /Difficulty/);
+    assert.match(hud, /0\.5x damage/);
+    const pausedAt = evaluate("simulation.cycle");
+    await frame(0, 1);
+    assert.equal(evaluate("document.getElementById('difficulty-isHalfDamage').getAttribute('aria-checked')"), String(!initial));
+    assert.equal(evaluate("simulation.difficultyOptions.isHalfDamage"), initial);
+    assert.equal(evaluate("simulation.cycle"), pausedAt);
+    await frame(0, 1024);
+    await frame(0, 1);
+    assert.equal(evaluate("simulation.difficultyOptions.isHalfDamage"), !initial);
+    assert.equal(evaluate("simulation.isChoosing || simulation.paused"), false);
+    for (let i = 0; i < 6; ++i) await frame();
+    evaluate("flushSave()");
+    assert.equal(JSON.parse(savedSettings.localSettings).difficultyOptions.isHalfDamage, !initial);
+    assert.ok(evaluate("simulation.cycle") > pausedAt);
+    assert.match(hud, /initial/);
+    console.log("Difficulty pickup opened, accepted a changed option and confirmation, and resumed gameplay.");
+
+    evaluate("level.constraintDescription1 = 'Low gravity'; level.constraintPopUp()");
+    await frame();
+    assert.match(hud, /Level constraint/);
+    assert.match(hud, /Low gravity/);
+    await frame(0, 0, 0, 49);
+    assert.equal(evaluate("simulation.isChoosing || simulation.paused"), false);
+
+    evaluate("powerUps.gun.effect()");
+    await settle();
+    const gunChoice = evaluate("activeMenu().items.find(item => b.guns.some(gun => gun.name === item.label)).label");
+    await select(gunChoice);
+    assert.equal(evaluate("b.inventory.length"), 1);
+    assert.equal(evaluate("simulation.isChoosing"), false);
+
+    evaluate("powerUps.field.effect()");
+    await settle();
+    const selectedField = evaluate("activeMenu().items.find(item => m.fieldUpgrades.some(field => field.name === item.label)).label");
+    await select(selectedField);
+    assert.equal(evaluate("m.fieldUpgrades[m.fieldMode].name"), selectedField);
+    assert.equal(evaluate("simulation.isChoosing || simulation.paused"), false);
+
+    evaluate("powerUps.research.count = 2; powerUps.tech.effect()");
+    await settle();
+    assert.ok(evaluate("activeMenu().items.length") > 1);
+    await select("research");
+    assert.equal(evaluate("powerUps.research.count"), 1);
+    await settle();
+    await frame(0, 2);
+    assert.equal(evaluate("simulation.isChoosing"), false);
+
+    evaluate("powerUps.warp.effect()");
+    await frame();
+    assert.match(hud, /cancel/);
+    await frame(0, 2);
+    assert.equal(evaluate("simulation.isChoosing || simulation.paused"), false);
+
+    await frame(0, 16);
+    await select("Weapons and field");
+    assert.match(hud, new RegExp(gunChoice));
+    await frame(0, 2);
+    await select("Run log");
+    assert.match(hud, /^Run log/);
+    await frame(0, 2);
+    evaluate("saveGame.latest = saveGame.create()");
+    await select("Export SD checkpoint");
+    assert.match(hud, /Checkpoint saved/);
+    assert.ok(exportedCheckpoint);
+    await frame(0, 2);
+    await select("Return to title");
+    await select("Return to title");
+    await settle();
+    assert.equal(evaluate("simulation.onTitlePage"), true);
+
+    await select("Settings");
+    const initialNumbers = evaluate("localSettings.showDmgNumbers");
+    await select("Damage numbers");
+    assert.equal(evaluate("localSettings.showDmgNumbers"), !initialNumbers);
+    await select("Seed:");
+    await select("Enter seed");
+    assert.equal(evaluate("document.getElementById('seed').value"), "1942");
+    await frame(0, 2);
+    await select("Inspect seed");
+    assert.match(hud, /^Seed: 1942/);
+    await frame(0, 2);
+    await select("Level pool");
+    const levelName = evaluate("level.playableLevels[0]");
+    const previous = evaluate(`levelPoolMenu.isInPool(${JSON.stringify(levelName)})`);
+    await select(levelName);
+    assert.equal(evaluate(`levelPoolMenu.isInPool(${JSON.stringify(levelName)})`), !previous);
+    await frame(0, 2);
+    await select("Import SD checkpoint");
+    await settle();
+    assert.equal(evaluate("simulation.onTitlePage"), false);
+    evaluate("level.endRun()");
+    await settle();
+
+    await select("Community levels");
+    assert.match(hud, /Community levels/);
+    await select("Progression level pool");
+    assert.match(hud, /Level pool/);
+    await frame(0, 2);
+    importedLevel = evaluate(`JSON.stringify({
+        ...levelData.blank("nativeTestMap"),
+        levelCode: "throw new Error('Imported code must stay inactive')"
+    })`);
+    await select("Import SD level");
+    assert.match(hud, /Added nativeTestMap/);
+    assert.equal(evaluate("levelData.store.get('nativeTestMap').levelCode"), "");
+    await frame(0, 2);
+    await select("walk");
+    await settle();
+    assert.equal(evaluate("simulation.onTitlePage || !simulation.isTraining"), false);
+    evaluate("level.endRun()");
+    await settle();
+
+    await select("Experiment");
+    await settle();
+    assert.equal(evaluate("build.isExperimentSelection"), true);
+    await select("Weapons");
+    await select("nail gun");
+    assert.ok(evaluate("b.inventory.length") > 0);
+    await frame(0, 2);
+    await select("Start experiment");
+    await settle();
+    assert.equal(evaluate("build.isExperimentSelection || simulation.paused"), false);
+    console.log("Constraint, gun/field/tech drafts, warp, pause/loadout, settings, seed, level pool, community and experiment menus passed.");
+} else {
+    evaluate("level.trainingBasicsDone()");
+    await frame();
+    assert.match(hud, /tutorial complete/i);
+    await select("training");
+    await settle();
+    assert.equal(evaluate("simulation.isChoosing || simulation.paused"), false);
+    console.log("Tutorial instructions and its completion menu passed.");
+}

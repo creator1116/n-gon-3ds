@@ -24,13 +24,22 @@ class EventTarget {
 
     removeEventListener(type, listener) { this.listeners.get(type)?.delete(listener); }
 
+    hasEventHandler(type) {
+        return typeof this[`on${type}`] === "function" || !!this.listeners.get(type)?.size;
+    }
+
     dispatchEvent(event) {
         event.target ??= this;
         event.currentTarget = this;
         event.preventDefault ??= () => { event.defaultPrevented = true; };
         event.stopPropagation ??= () => { event.cancelBubble = true; };
         const propertyHandler = this[`on${event.type}`];
-        if (typeof propertyHandler === "function") propertyHandler.call(this, event);
+        if (typeof propertyHandler === "function") {
+            if (propertyHandler.call(this, event) === false) event.preventDefault();
+        } else if (propertyHandler === undefined) {
+            const code = this.getAttribute?.(`on${event.type}`);
+            if (code && Function("event", code).call(this, event) === false) event.preventDefault();
+        }
         for (const [listener, once] of this.listeners.get(event.type) || []) {
             if (once) this.removeEventListener(event.type, listener);
             listener.call(this, event);
@@ -45,6 +54,7 @@ const addEventListener = windowEvents.addEventListener.bind(windowEvents);
 const removeEventListener = windowEvents.removeEventListener.bind(windowEvents);
 const dispatchEvent = windowEvents.dispatchEvent.bind(windowEvents);
 Object.assign(window, { innerWidth, innerHeight, devicePixelRatio, addEventListener, removeEventListener });
+window.scrollTo = () => {};
 
 const frames = new Map();
 const timers = new Map();
@@ -79,14 +89,18 @@ function advanceTimers(now) {
 
 function advanceFrame(now, mainCycle) {
     animationTime = now;
+    let ranMainCycle = false;
     try {
         for (const id of [...frames.keys()]) {
             const frame = frames.get(id);
             frames.delete(id);
-            if (frame === mainCycle && simulation.fpsCap === 60) {
-                // The native clock already scheduled this fixed step. The web
-                // loop's integer Date.now() check would skip some 16 ms steps.
-                simulation.then = Math.min(simulation.then, Date.now() - 17);
+            if (frame === mainCycle) {
+                if (simulation.paused || ranMainCycle) continue;
+                ranMainCycle = true;
+                if (simulation.fpsCap === 60) {
+                    // The native clock already scheduled this fixed step.
+                    simulation.then = Math.min(simulation.then, Date.now() - 17);
+                }
             }
             if (frame) frame(now);
         }
@@ -98,6 +112,8 @@ function advanceFrame(now, mainCycle) {
 const persisted = new Map(Object.entries(JSON.parse(__readSave() || "{}")));
 let saveDirty = false;
 const localStorage = {
+    get length() { return persisted.size; },
+    key(index) { return [...persisted.keys()][index] ?? null; },
     getItem: key => persisted.get(String(key)) ?? null,
     setItem(key, value) {
         key = String(key);
@@ -108,6 +124,7 @@ const localStorage = {
     },
     removeItem(key) { saveDirty = persisted.delete(String(key)) || saveDirty; },
 };
+window.localStorage = localStorage;
 function flushSave() {
     if (saveDirty && __writeSave(JSON.stringify(Object.fromEntries(persisted)))) saveDirty = false;
 }
@@ -155,6 +172,12 @@ class Element extends EventTarget {
     set id(value) { this.setAttribute("id", value); }
     get id() { return this.getAttribute("id") || ""; }
     get parentElement() { return this.parentNode instanceof Element ? this.parentNode : null; }
+    get isConnected() {
+        for (let node = this; node; node = node.parentNode) {
+            if (node === this.ownerDocument || node === this.ownerDocument.documentElement) return true;
+        }
+        return false;
+    }
     get children() { return this.childNodes.filter(node => node instanceof Element); }
     get firstElementChild() { return this.children[0] || null; }
     get firstChild() { return this.childNodes[0] || null; }
@@ -180,7 +203,7 @@ class Element extends EventTarget {
         this.attributes[name] = value;
         if (name === "class") this.className = value;
         if (["value", "type", "src", "href", "title"].includes(name)) this[name] = value;
-        if (["checked", "hidden", "open"].includes(name)) this[name] = true;
+        if (["checked", "disabled", "hidden", "open"].includes(name)) this[name] = true;
         if (name.startsWith("data-")) {
             const key = name.slice(5).replace(/-([a-z])/g, (_, letter) => letter.toUpperCase());
             this.dataset[key] = value;
@@ -200,6 +223,10 @@ class Element extends EventTarget {
     removeAttribute(name) {
         if (name === "id" && this.hasAttribute("id")) this.ownerDocument.idsDirty = true;
         delete this.attributes[name];
+        if (["checked", "disabled", "hidden", "open"].includes(name)) this[name] = false;
+    }
+    hasEventHandler(type) {
+        return super.hasEventHandler(type) || (this[`on${type}`] === undefined && !!this.getAttribute(`on${type}`));
     }
     appendChild(node) {
         node.parentNode?.removeChild(node);
@@ -304,10 +331,16 @@ class Element extends EventTarget {
     blur() { if (this.ownerDocument.activeElement === this) this.ownerDocument.activeElement = this.ownerDocument.body; }
     click() {
         if (this.disabled) return;
-        const event = { type: "click", bubbles: true, detail: 0 };
-        const code = this.getAttribute("onclick");
-        if (code && this.onclick === undefined) Function("event", code).call(this, event);
-        this.dispatchEvent(event);
+        const checkbox = this.tagName === "INPUT" && this.type === "checkbox";
+        const wasChecked = this.checked;
+        if (checkbox) this.checked = !wasChecked;
+        const accepted = this.dispatchEvent({ type: "click", bubbles: true, detail: 0 });
+        if (checkbox && this.checked !== wasChecked) {
+            if (accepted) {
+                this.dispatchEvent({ type: "input", bubbles: true });
+                this.dispatchEvent({ type: "change", bubbles: true });
+            } else this.checked = wasChecked;
+        }
     }
 }
 

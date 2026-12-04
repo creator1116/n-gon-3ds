@@ -13,9 +13,17 @@ Copy `n-gon.3dsx` to `/3ds/n-gon/n-gon.3dsx` on the SD card and open it from the
 | ZR / ZL | Fire / field |
 | L / R | Previous / next weapon |
 | Start | Pause or resume |
-| D-Pad and A in a draft | Move and confirm |
-| Touchscreen | Tap a title or draft option |
+| D-Pad and A in menus | Move and select |
+| L / R or D-Pad left / right | Page through long menus |
+| B in menus | Go back or cancel when available |
+| X in menus | Read the full description of a highlighted option |
+| Start in the difficulty menu | Apply the selected difficulty options |
+| Touchscreen | Tap a visible menu option |
 | Start + Select | Exit |
+
+The bottom screen shows the difficulty options, upgrade drafts, and tutorial prompts using the 3DS controls. From Pause you can inspect equipment, tech, difficulty, and the run log. From the title screen you can choose a community level, edit the progression pool, inspect a seed, or set up an experiment.
+
+The pause menu can export a run checkpoint once one exists. It writes `/3ds/n-gon/checkpoint.json`, which the title settings can import. The community picker can import a level-data JSON file from `/3ds/n-gon/level.json`. Imported level data uses the map geometry and element settings.
 
 ## Build
 
@@ -28,7 +36,7 @@ $ngonSource = (Get-Location).Path
 docker run --rm --mount "type=bind,source=$ngonSource,target=/work" --workdir /work/platform/3ds devkitpro/devkitarm:latest make -j4
 ```
 
-The desktop smoke tests run with `node platform/3ds/smoke.mjs` and `node platform/3ds/smoke.mjs --tutorial` from the same checkout root. They cover boot, movement, and pause with the original game scripts, and check that three seconds of normal gameplay produces 180 simulation ticks and 90 draws.
+The desktop smoke tests run with `node platform/3ds/smoke.mjs` and `node platform/3ds/smoke.mjs --tutorial` from the same checkout root. They cover boot, movement, pause, the difficulty pickup, draft and tutorial choices, title menus, and SD import/export with the original game scripts. They also check that three seconds of normal gameplay produces 180 simulation ticks and 90 draws.
 
 ## Performance
 
@@ -42,4 +50,4 @@ Use New 3DS mode and set **CPU Clock Speed** to **300%** when testing with Azaha
 
 ## Current scope
 
-This build has a compact title menu, native controls, and software-rendered vector gameplay. Image drawing, Web Audio, the desktop menus, and the level editor still need platform support. Some later levels and effects depend on additional browser behavior. Sustained 60 TPS and 30 FPS in busy levels still need measurement on a physical New Nintendo 3DS XL.
+This build has native controls, bottom-screen menus, and software-rendered vector gameplay. The desktop level editor, browser file and clipboard dialogs, image drawing, and Web Audio still need platform support. Some later levels and effects depend on additional browser behavior. Sustained 60 TPS and 30 FPS in busy levels still need measurement on a physical New Nintendo 3DS XL.

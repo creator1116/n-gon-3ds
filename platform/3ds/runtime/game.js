@@ -2,8 +2,6 @@ const buttons = {
     a: 1, b: 2, x: 4, y: 8, start: 16, select: 32, l: 64, r: 128,
     zl: 256, zr: 512, up: 1024, down: 2048, left: 4096, right: 8192,
 };
-let selectedChoice = 0;
-let choiceMarkup;
 let aimX = 1;
 let aimY = 0;
 let lastHud = "";
@@ -31,6 +29,7 @@ function bootGame(html) {
     // The interactive web title uses SVG layout. The lower screen presents the
     // same start, tutorial and continue actions through native buttons.
     titlePage.stop();
+    levelPoolMenu.thumbnail = () => "";
     localSettings.isAutoFullscreen = false;
     simulation.fpsCapDefault = 60;
     simulation.fpsCap = simulation.fpsCapDefault;
@@ -39,6 +38,8 @@ function bootGame(html) {
     simulation.draw.bodyDefault = drawVisibleBlocks;
     mobs.drawDefault = drawVisibleMobs;
     simulation.clearTimeouts = () => timers.clear();
+    // The software renderer has no browser GPU shaders to warm up.
+    simulation.warmShaders = () => {};
     const drawLeg = m.skin.defaultDrawLegs;
     m.skin.defaultDrawLegs = function(stroke) {
         if (ctx.rendering) drawLeg.call(this, stroke);
@@ -110,53 +111,21 @@ function drawVisibleMobs() {
     }
 }
 
-function menuOptions() {
-    const grid = document.getElementById("choose-grid");
-    return grid.querySelectorAll(".choose-grid-module, .cancel-card, .research-card, button, #choose-difficulty")
-        .filter(item => !item.disabled && (typeof item.onclick === "function" || item.getAttribute("onclick")));
-}
-
 function updateInput(held, pressed, moveX, moveY, stickX, stickY, touchY) {
     const down = name => (held & buttons[name]) !== 0;
     const hit = name => (pressed & buttons[name]) !== 0;
-    const touchedRow = Math.floor((touchY - 6) / 16);
-    if (simulation.onTitlePage) {
-        if (hit("a") || touchedRow === 2) simulation.startGame();
-        else if (hit("x") || touchedRow === 3) level.startTutorial();
-        else if ((hit("y") || touchedRow === 4) && document.getElementById("continue-button").style.display !== "none") saveGame.continueRun();
+    if (menuIsOpen()) {
+        input.reset();
+        if (pressed || touchY >= 0) updateMenuInput(activeMenu(), pressed, touchY);
         return;
     }
 
-    if (simulation.isChoosing) {
+    if (hit("start")) {
+        currentMenuKey = undefined;
+        simulation.paused = true;
         input.reset();
-        const grid = document.getElementById("choose-grid");
-        if (choiceMarkup !== grid.innerHTML) {
-            choiceMarkup = grid.innerHTML;
-            selectedChoice = 0;
-        }
-        const options = menuOptions();
-        if (!options.length) return;
-        if (touchedRow >= 2 && touchedRow <= 10) {
-            options[Math.max(0, selectedChoice - 4) + touchedRow - 2]?.click();
-            return;
-        }
-        if (hit("down") || hit("right")) selectedChoice = (selectedChoice + 1) % options.length;
-        if (hit("up") || hit("left")) selectedChoice = (selectedChoice + options.length - 1) % options.length;
-        if (hit("a")) options[selectedChoice]?.click();
-        if (hit("b")) options.find(option => option.classList.contains("cancel-card"))?.click();
         return;
     }
-
-    if (hit("start") && m.alive) {
-        simulation.paused = !simulation.paused;
-        input.reset();
-        if (!simulation.paused) {
-            simulation.then = Date.now();
-            requestAnimationFrame(cycle);
-        }
-        return;
-    }
-    if (simulation.paused || !m.alive) return;
     input.left = down("left") || moveX < -25;
     input.right = down("right") || moveX > 25;
     input.down = down("b") || down("down") || moveY < -40;
@@ -181,44 +150,20 @@ function updateInput(held, pressed, moveX, moveY, stickX, stickY, touchY) {
     simulation.mouse.y = canvas.height2 + (m.pos.y + m.transY - canvas.height2) * viewScale + aimY * 64;
 }
 
-function wrapHud(text, width = 38) {
-    const lines = [];
-    let line = "";
-    for (const word of String(text).replace(/\s+/g, " ").trim().split(" ")) {
-        if (line && line.length + word.length + 1 > width) {
-            lines.push(line);
-            line = "";
-        }
-        line += (line ? " " : "") + word;
-    }
-    if (line) lines.push(line);
-    return lines;
-}
-
 function hudText() {
-    const footer = "START + SELECT   Exit";
-    if (simulation.onTitlePage) {
-        const canContinue = document.getElementById("continue-button").style.display !== "none";
-        return ["n-gon", "", "A   New run", "X   Tutorial", ...(canContinue ? ["Y   Continue run"] : []), "",
-            "Circle Pad   Move", "C Stick      Aim", "A / B        Jump / crouch", "ZR / ZL      Fire / field", "L / R        Change weapon", "START        Pause", footer].join("\n");
-    }
-    if (simulation.isChoosing) {
-        const options = menuOptions();
-        const first = Math.max(0, selectedChoice - 4);
-        const visible = options.slice(first, first + 9).map((option, offset) => {
-            const title = option.querySelector(".name, strong, b")?.textContent || option.textContent;
-            return `${first + offset === selectedChoice ? ">" : " "} ${wrapHud(title, 35)[0] || "Select"}`;
-        });
-        return ["Choose", "", ...visible, "", "D-Pad   Move   A   Select", footer].join("\n");
-    }
-    if (simulation.paused) return ["Paused", "", "START   Resume", footer].join("\n");
+    const menu = activeMenu();
+    if (menu) return menuHud(menu);
 
     const gun = b.guns[b.activeGun];
     const health = Math.max(0, Math.round(m.health * 100));
     const energy = Math.max(0, Math.round(m.energy * 100));
     const stage = level.levels[level.onLevel] || "";
-    return [stage, "", `Health ${health}%   Energy ${energy}%`, gun ? `${gun.name}  [${gun.ammo === Infinity ? "unlimited" : gun.ammo}]` : "", timingLabel,
-        "Circle Pad / C Stick   Move / aim", "A / B       Jump / crouch", "ZR / ZL     Fire / field", "L / R       Change weapon", "START       Pause", footer].join("\n");
+    const log = gameplayLog().slice(simulation.isTraining ? -6 : -3);
+    return [stage, `Health ${health}%   Energy ${energy}%`, gun ? gunLabel(gun) : "",
+        wrapHud(`Field: ${m.fieldUpgrades[m.fieldMode]?.name || ""}   Research: ${powerUps.research.count}`)[0],
+        timingLabel, "", ...log,
+        ...(simulation.isTraining ? ["START   Pause"] : ["A / B   Jump / crouch   ZR / ZL   Fire / field", "L / R   Change weapon   START   Pause"]),
+        exitHint].join("\n");
 }
 
 function runSimulation(now) {
@@ -246,6 +191,7 @@ function gameFrame(held, pressed, moveX, moveY, stickX, stickY, touchY = -1, pre
     updateInput(held, pressed, moveX, moveY, stickX, stickY, touchY);
     const beforeCycle = simulation.cycle;
     runSimulation(started);
+    if (wasTitle !== simulation.onTitlePage) resetMenus();
     if (!simulation.onTitlePage) menuStarted = false;
     if (simulation.onTitlePage && (wasTitle !== simulation.onTitlePage || !menuStarted)) {
         titlePage.stop();
@@ -253,7 +199,7 @@ function gameFrame(held, pressed, moveX, moveY, stickX, stickY, touchY = -1, pre
         __drawing(7, "n-gon", 200, 120, 46, "center", "middle", [1, 0, 0, 1, 0, 0], "#222", 1, 1);
         menuStarted = true;
     }
-    const mode = simulation.onTitlePage ? "title" : simulation.isChoosing ? "choose" : simulation.paused ? "paused" : "run";
+    const mode = simulation.isChoosing ? "choose" : simulation.onTitlePage ? "title" : !m.alive ? "dead" : simulation.paused ? "paused" : "run";
     if (mode === "run") {
         timingStart ??= started;
         timingSteps += Math.max(0, simulation.cycle - beforeCycle);

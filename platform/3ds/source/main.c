@@ -12,6 +12,9 @@
 #define SAVE_DIRECTORY "sdmc:/3ds/n-gon"
 #define SAVE_FILE SAVE_DIRECTORY "/save.json"
 #define TEMP_SAVE SAVE_DIRECTORY "/save.tmp"
+#define CHECKPOINT_FILE SAVE_DIRECTORY "/checkpoint.json"
+#define TEMP_CHECKPOINT SAVE_DIRECTORY "/checkpoint.tmp"
+#define LOCAL_LEVEL_FILE SAVE_DIRECTORY "/level.json"
 #define SCRIPT_LIMIT (12 * 1024 * 1024)
 #define SAVE_LIMIT (2 * 1024 * 1024)
 
@@ -73,36 +76,73 @@ static JSValue clock_ms(JSContext *ctx, JSValueConst self, int argc, JSValueCons
     return JS_NewFloat64(ctx, (double)(svcGetSystemTick() - clock_start) * (1000.0 / SYSCLOCK_ARM11));
 }
 
-static JSValue read_save(JSContext *ctx, JSValueConst self, int argc, JSValueConst *args)
+static JSValue read_storage(JSContext *ctx, const char *path)
 {
-    (void)self; (void)argc; (void)args;
     size_t length;
-    char *contents = read_file(SAVE_FILE, SAVE_LIMIT, &length);
+    char *contents = read_file(path, SAVE_LIMIT, &length);
     if (!contents) return JS_NULL;
     JSValue value = JS_NewStringLen(ctx, contents, length);
     free(contents);
     return value;
 }
 
-static JSValue write_save(JSContext *ctx, JSValueConst self, int argc, JSValueConst *args)
+static JSValue write_storage(JSContext *ctx, JSValueConst value, const char *path, const char *temp_path)
 {
-    (void)self;
-    if (!argc) return JS_FALSE;
     size_t length;
-    const char *data = JS_ToCStringLen(ctx, &length, args[0]);
+    const char *data = JS_ToCStringLen(ctx, &length, value);
     if (!data) return JS_EXCEPTION;
     mkdir("sdmc:/3ds", 0777);
     mkdir(SAVE_DIRECTORY, 0777);
-    FILE *file = length <= SAVE_LIMIT ? fopen(TEMP_SAVE, "wb") : NULL;
+    FILE *file = length <= SAVE_LIMIT ? fopen(temp_path, "wb") : NULL;
     bool ok = false;
     if (file) {
         ok = fwrite(data, 1, length, file) == length;
         if (fclose(file) != 0) ok = false;
-        if (ok) ok = rename(TEMP_SAVE, SAVE_FILE) == 0;
-        if (!ok) remove(TEMP_SAVE);
+        if (ok) ok = rename(temp_path, path) == 0;
+        if (!ok) remove(temp_path);
     }
     JS_FreeCString(ctx, data);
     return JS_NewBool(ctx, ok);
+}
+
+static JSValue read_saves(JSContext *ctx, JSValueConst self, int argc, JSValueConst *args, int checkpoint)
+{
+    (void)self; (void)argc; (void)args;
+    return read_storage(ctx, checkpoint ? CHECKPOINT_FILE : SAVE_FILE);
+}
+
+static JSValue read_level(JSContext *ctx, JSValueConst self, int argc, JSValueConst *args)
+{
+    (void)self; (void)argc; (void)args;
+    return read_storage(ctx, LOCAL_LEVEL_FILE);
+}
+
+static JSValue write_saves(JSContext *ctx, JSValueConst self, int argc, JSValueConst *args, int checkpoint)
+{
+    (void)self;
+    if (!argc) return JS_FALSE;
+    return write_storage(ctx, args[0], checkpoint ? CHECKPOINT_FILE : SAVE_FILE,
+        checkpoint ? TEMP_CHECKPOINT : TEMP_SAVE);
+}
+
+static JSValue input_text(JSContext *ctx, JSValueConst self, int argc, JSValueConst *args)
+{
+    (void)self;
+    if (argc < 2) return JS_NULL;
+    const char *hint = JS_ToCString(ctx, args[0]);
+    const char *initial = JS_ToCString(ctx, args[1]);
+    SwkbdButton result = SWKBD_BUTTON_NONE;
+    char text[257] = {0};
+    if (hint && initial) {
+        SwkbdState keyboard;
+        swkbdInit(&keyboard, SWKBD_TYPE_NORMAL, 2, 64);
+        swkbdSetHintText(&keyboard, hint);
+        swkbdSetInitialText(&keyboard, initial);
+        result = swkbdInputText(&keyboard, text, sizeof(text));
+    }
+    JS_FreeCString(ctx, hint);
+    JS_FreeCString(ctx, initial);
+    return result == SWKBD_BUTTON_CONFIRM ? JS_NewString(ctx, text) : JS_NULL;
 }
 
 static JSValue show_hud(JSContext *ctx, JSValueConst self, int argc, JSValueConst *args)
@@ -174,8 +214,12 @@ static bool setup_game(JSContext *ctx, JSValueConst global)
     physics_install(ctx, global);
     add_function(ctx, global, "__clock", clock_ms, 0);
     add_function(ctx, global, "__loadScript", load_script, 1);
-    add_function(ctx, global, "__readSave", read_save, 0);
-    add_function(ctx, global, "__writeSave", write_save, 1);
+    JS_SetPropertyStr(ctx, global, "__readSave", JS_NewCFunctionMagic(ctx, read_saves, "__readSave", 0, JS_CFUNC_generic_magic, 0));
+    JS_SetPropertyStr(ctx, global, "__writeSave", JS_NewCFunctionMagic(ctx, write_saves, "__writeSave", 1, JS_CFUNC_generic_magic, 0));
+    JS_SetPropertyStr(ctx, global, "__readCheckpoint", JS_NewCFunctionMagic(ctx, read_saves, "__readCheckpoint", 0, JS_CFUNC_generic_magic, 1));
+    JS_SetPropertyStr(ctx, global, "__writeCheckpoint", JS_NewCFunctionMagic(ctx, write_saves, "__writeCheckpoint", 1, JS_CFUNC_generic_magic, 1));
+    add_function(ctx, global, "__readLocalLevel", read_level, 0);
+    add_function(ctx, global, "__inputText", input_text, 2);
     add_function(ctx, global, "__drawing", renderer_draw, 0);
     add_function(ctx, global, "__hud", show_hud, 1);
     JSValue console = JS_NewObject(ctx);
@@ -185,7 +229,8 @@ static bool setup_game(JSContext *ctx, JSValueConst global)
     add_function(ctx, console, "error", log_error, 1);
     JS_SetPropertyStr(ctx, global, "console", console);
 
-    const char *scripts[] = {"runtime/browser.js", "runtime/canvas.js", "runtime/physics.js", "runtime/game.js"};
+    const char *scripts[] = {"runtime/browser.js", "runtime/canvas.js", "runtime/physics.js",
+        "runtime/menu.js", "runtime/game.js"};
     for (unsigned i = 0; i < sizeof(scripts) / sizeof(scripts[0]); ++i) {
         if (!report_result(ctx, run_script(ctx, scripts[i]))) return false;
     }
