@@ -1,6 +1,6 @@
 # n-gon on New Nintendo 3DS XL
 
-This experimental homebrew port runs the existing n-gon JavaScript and Matter.js in QuickJS. The game view normally renders at 320 × 192. Under sustained load it can drop to 240 × 144, 200 × 120, or 160 × 96 and simplify default outlines on opaque regular enemies. The render always scales to the 400 × 240 top screen. The bottom screen shows the HUD and menus at its native resolution. The game scripts and runtime are packaged into the `.3dsx` so it can run offline.
+This experimental homebrew port runs the existing n-gon JavaScript and Matter.js in QuickJS. The top screen is 400 × 240. Settings offers three graphics modes. Balanced starts at native resolution and can reduce it to 320 × 192 or 240 × 144 under load. Sharp keeps the native resolution. Speed starts at 320 × 192 and can reduce it to 160 × 96. The bottom screen shows the HUD and menus at its native resolution. The game scripts and runtime are packaged into the `.3dsx` so it can run offline.
 
 Copy `n-gon.3dsx` to `/3ds/n-gon/n-gon.3dsx` on the SD card and open it from the Homebrew Launcher. The port stores saves in `/3ds/n-gon/save.json`.
 
@@ -16,7 +16,7 @@ Copy `n-gon.3dsx` to `/3ds/n-gon/n-gon.3dsx` on the SD card and open it from the
 | D-Pad and A in menus | Move and select |
 | L / R or D-Pad left / right | Page through long menus |
 | B in menus | Go back or cancel when available |
-| X in menus | Read the full description of a highlighted option |
+| X in menus | Read the full description of a highlighted option, then use L / R or the D-Pad to turn pages |
 | Start in the difficulty menu | Apply the selected difficulty options |
 | Touchscreen | Tap a visible menu option |
 | Start + Select | Exit |
@@ -41,6 +41,8 @@ The desktop smoke tests run with `node platform/3ds/smoke.mjs` and `node platfor
 ## Performance
 
 Normal gameplay uses the original Matter.js step of 1/60 second. The top screen draws every second simulation tick for a 30 FPS target. The bottom screen displays the measured tick and presentation rates. A stalled frame can process up to three simulation ticks before returning to display and input.
+
+Settings shows the current CPU clock and L2 cache state when the firmware exposes those readings. This helps diagnose slowdowns on the handheld.
 
 The port filters off-screen drawing, packs projectile paths in native code, reuses packed terrain paths and gradients, and uses flat fills for moving blocks. Both screens use RGB565. The runtime uploads a screen only when its pixels change. Native kernels batch body integration, force clearing, and constraint warm-up, and accelerate the position and velocity solvers while retaining the bundled Matter.js simulation. The velocity solver reuses its contact data for warm-up impulses. The collision sweep skips fixed-body pairs and reads collision filters only after bounds overlap. The native detector resolves overlapping polygons and their contact points in one call. Native visibility rays avoid creating temporary bodies when the result is unambiguous. Weapon HUD updates use indexed element IDs.
 

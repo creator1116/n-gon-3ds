@@ -24,13 +24,23 @@ let timingFrames = 0;
 let timingLabel = "60 TPS / 30 FPS target";
 const rasterIncreaseThreshold = [14.5, 17.5, 21.5, 27];
 const rasterDecreaseThreshold = [0, 11.5, 12, 16, 21];
+const graphicsProfiles = {
+    Balanced: [0, 1, 1, 2, 2],
+    Sharp: [0, 0, 0, 0, 0],
+    Speed: [1, 2, 3, 4, 4],
+};
+const graphicsModes = Object.keys(graphicsProfiles);
+let graphicsMode = graphicsModes[0];
 let rasterTier = 0;
+let requestedRaster = 0;
 let averageFrameWork = 0;
 let rasterChangeSince;
 
 function bootGame(html) {
     loadDocument(html);
     for (const script of document.querySelectorAll("script[src]")) __loadScript(script.src);
+    const savedGraphics = localStorage.getItem("3ds-graphics-mode");
+    if (graphicsModes.includes(savedGraphics)) graphicsMode = savedGraphics;
     installNativePhysics();
     if (typeof __applyMatterGravity === "function") {
         simulation.gravity = () => __applyMatterGravity(m.isTimeDilated ? null : powerUp, m.isTimeDilated ? null : body,
@@ -58,6 +68,11 @@ function bootGame(html) {
     __drawing(6, "#f3f3f3");
     __drawing(7, "n-gon", 200, 120, 46, "center", "middle", [1, 0, 0, 1, 0, 0], "#222", 1, 1);
     menuStarted = true;
+}
+
+function cycleGraphicsMode() {
+    graphicsMode = graphicsModes[(graphicsModes.indexOf(graphicsMode) + 1) % graphicsModes.length];
+    localStorage.setItem("3ds-graphics-mode", graphicsMode);
 }
 
 function addPolygon(path, vertices) {
@@ -224,7 +239,6 @@ function updateRasterBudget(started, running) {
         if (rasterTier > 0) {
             rasterTier = 0;
             ctx.simplifyEffects = false;
-            __drawing(14, rasterTier);
         }
         return;
     }
@@ -242,7 +256,6 @@ function updateRasterBudget(started, running) {
         rasterTier += increase ? 1 : -1;
         rasterChangeSince = undefined;
         ctx.simplifyEffects = rasterTier >= 3;
-        __drawing(14, rasterTier);
     }
 }
 
@@ -289,4 +302,9 @@ function gameFrame(held, pressed, moveX, moveY, stickX, stickY, touchY = -1, pre
         nextSave = performance.now() + 2000;
     }
     updateRasterBudget(started, mode === "run");
+    const nextRaster = mode === "run" ? graphicsProfiles[graphicsMode][rasterTier] : 0;
+    if (nextRaster !== requestedRaster) {
+        requestedRaster = nextRaster;
+        __drawing(14, requestedRaster);
+    }
 }

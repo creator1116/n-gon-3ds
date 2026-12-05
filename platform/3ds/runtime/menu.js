@@ -4,6 +4,9 @@ let currentMenuKey;
 let menuFocus = 0;
 let menuFirst = 0;
 const menuPages = [];
+const detailRows = 10;
+const detailWidth = 294;
+const hudWidths = new Map();
 
 const controlLines = [
     "Circle Pad / D-Pad   Move", "C Stick   Aim", "A / B   Jump / crouch",
@@ -11,11 +14,12 @@ const controlLines = [
     "D-Pad / A / B   Move / select / back", "Touch screen   Select a row",
 ];
 
-function plainMenuText(node) {
+function plainMenuText(node, excluded = null) {
+    if (node === excluded) return "";
     if (!(node instanceof Element)) return node.textContent || "";
     if (node.hidden || node.style.display === "none" || ["SVG", "IMG", "TITLE"].includes(node.tagName)) return "";
     if (node.tagName === "BR") return " ";
-    const text = node.childNodes.map(plainMenuText).join("");
+    const text = node.childNodes.map(child => plainMenuText(child, excluded)).join("");
     return ["DIV", "P", "LI"].includes(node.tagName) ? ` ${text} ` : text;
 }
 
@@ -65,6 +69,52 @@ function wrapHud(text, width = 43) {
     return lines;
 }
 
+function hudWidth(text) {
+    let width = hudWidths.get(text);
+    if (width !== undefined) return width;
+    width = __drawing(9, text, 14) || Array.from(text).length * 7;
+    if (hudWidths.size >= 512) hudWidths.clear();
+    hudWidths.set(text, width);
+    return width;
+}
+
+function wrapDescription(text, width = detailWidth) {
+    const lines = [];
+    for (const paragraph of String(text).split("\n")) {
+        let line = "";
+        for (const word of paragraph.trim().split(/\s+/)) {
+            if (!word) continue;
+            const attempt = line ? `${line} ${word}` : word;
+            if (hudWidth(attempt) <= width) {
+                line = attempt;
+                continue;
+            }
+            if (line) lines.push(line);
+            line = "";
+            if (hudWidth(word) <= width) {
+                line = word;
+                continue;
+            }
+            for (const character of word) {
+                if (line && hudWidth(line + character) > width) {
+                    lines.push(line);
+                    line = "";
+                }
+                line += character;
+            }
+        }
+        if (line) lines.push(line);
+    }
+    return lines;
+}
+
+function descriptionPreview(lines) {
+    if (lines.length <= 2) return lines.slice();
+    let last = lines[1];
+    while (last && hudWidth(`${last}…`) > detailWidth) last = last.slice(0, -1);
+    return [lines[0], `${last.trimEnd()}…`];
+}
+
 function menuItem(label, activate, detail = "", disabled = false) {
     return { label, activate, detail, disabled };
 }
@@ -95,6 +145,18 @@ function textPage(title, lines) {
     return () => menuPage(lines, title, lines.map(line => menuItem(line)));
 }
 
+function descriptionPage(title, lines) {
+    let page = 0;
+    const pages = Math.ceil(lines.length / detailRows);
+    const move = delta => () => { page = Math.max(0, Math.min(pages - 1, page + delta)); };
+    return () => menuPage(lines, title, [], {
+        status: pages > 1 ? `Page ${page + 1} of ${pages}` : "Full description",
+        description: lines.slice(page * detailRows, (page + 1) * detailRows),
+        hint: pages > 1 ? "D-Pad left / right or L / R   Page" : "",
+        shortcuts: { up: move(-1), down: move(1), left: move(-1), right: move(1), l: move(-1), r: move(1) },
+    });
+}
+
 function alert(message) {
     const shouldResume = !simulation.onTitlePage && !simulation.paused && m.alive;
     if (shouldResume) simulation.paused = true;
@@ -118,7 +180,9 @@ function setting(label, option, callback) {
 function settingsMenu() {
     const seed = document.getElementById("seed");
     return menuPage("settings", "Settings", [
-        setting("Performance mode", "isHideHUD", build.hideHUD),
+        menuItem(`Graphics: ${graphicsMode}`, cycleGraphicsMode,
+            "A cycles Balanced, Sharp, and Speed. Sharp draws at 400×240. Speed lowers the resolution further during combat."),
+        setting("Hide gameplay overlays", "isHideHUD", build.hideHUD),
         setting("Damage numbers", "showDmgNumbers", build.showDmgNumbers),
         setting("Line of sight", "isLineOfSight", build.lineOfSight),
         ...(simulation.onTitlePage ? [
@@ -132,7 +196,7 @@ function settingsMenu() {
                 "Reads /3ds/n-gon/checkpoint.json from the SD card."),
         ] : []),
         menuItem("Controls", () => openMenu(textPage("Controls", controlLines))),
-    ]);
+    ], { status: typeof __cpuStatus === "function" ? __cpuStatus() : "" });
 }
 
 function editSeed() {
@@ -239,7 +303,8 @@ function pauseMenu() {
                 () => simulation.switchToGunInInventory(index), plainMarkup(b.guns[gun].descriptionFunction()))),
         ]))),
         menuItem("Tech", () => openMenu(() => menuPage("tech", "Tech", tech.tech.filter(item => item.count > 0)
-            .map(item => menuItem(`${item.name}  [${item.count}]`, null, plainMarkup(item.description)))))),
+            .map(item => menuItem(`${item.name}  [${item.count}]`, null,
+                plainMarkup(item.descriptionFunction?.() ?? item.description)))))),
         menuItem("Difficulty", () => openMenu(() => menuPage("run-difficulty", "Difficulty", powerUps.difficulty.options
             .map(option => menuItem(`[${simulation.difficultyOptions[option.key] ? "x" : " "}] ${plainMarkup(option.text).trim()}`))))),
         menuItem("Run log", () => openMenu(textPage("Run log", gameplayLog(true)))),
@@ -299,8 +364,8 @@ function elementMenuItem(element) {
     const shown = element.getAttribute("aria-checked");
     if (shown !== null) label = `[${shown === "true" ? "x" : " "}] ${label}`;
     const cardText = element.querySelector(".card-text");
-    const detail = blurred ? "" :
-        element.title || (heading && cardText ? plainMenuText(cardText).trim().slice(plainMenuText(heading).trim().length) : "");
+    const cardDescription = heading && cardText ? plainMenuText(cardText, heading).trim() : "";
+    const detail = blurred ? "" : cardDescription || element.title || "";
     return menuItem(label, () => element.click(), detail, element.disabled);
 }
 
@@ -394,13 +459,21 @@ function updateMenuInput(menu, pressed, touchY) {
     if (touched >= 0 && touched < menuRows && menu.items[menuFirst + touched]) menuFocus = menuFirst + touched;
     const item = menu.items[menuFocus];
     const tapped = touched >= 0 && touched < menuRows && menu.items[menuFirst + touched];
-    if ((hit("a") || tapped) && !item.disabled) item.activate?.();
     const detail = item.detail || menu.notice;
-    if (hit("x") && detail) openMenu(textPage(item.label, wrapHud(detail)));
+    if (detail && (hit("x") || ((hit("a") || tapped) && !item.activate))) {
+        openMenu(descriptionPage(item.label, wrapDescription(detail)));
+        return;
+    }
+    if ((hit("a") || tapped) && !item.disabled) item.activate?.();
 }
 
 function menuHud(menu) {
     syncMenu(menu);
+    if (menu.description) {
+        const rows = menu.description.slice();
+        while (rows.length < detailRows) rows.push("");
+        return [wrapHud(menu.title)[0], menu.status, ...rows, menu.hint, "B   Back"].join("\n");
+    }
     const count = menu.items.length;
     const rows = menu.items.slice(menuFirst, menuFirst + menuRows).map((item, offset) => {
         const prefix = menuFirst + offset === menuFocus ? ">" : " ";
@@ -408,12 +481,14 @@ function menuHud(menu) {
     });
     const status = menu.status || (count > menuRows ? `${menuFocus + 1} of ${count}   L/R   Page` : "");
     const detail = count ? menu.items[menuFocus]?.detail || menu.notice : menu.notice;
-    if (!count && detail) rows.push(...wrapHud(detail).slice(0, menuRows));
+    const detailLines = wrapDescription(detail || "");
+    if (!count && detail) rows.push(...detailLines.slice(0, menuRows));
     while (rows.length < menuRows) rows.push("");
-    const description = count ? wrapHud(detail || "").slice(0, 2) : [];
+    const description = count ? descriptionPreview(detailLines) : [];
     while (description.length < 2) description.push("");
-    const footer = menuPages.length || menu.back ? "B   Back" : exitHint;
+    const back = menuPages.length || menu.back ? "B   Back" : exitHint;
+    const footer = count && detail ? `${back}   X   Full description` : back;
     const hint = menu.hint || (count ? "D-Pad   Move   A   Select" : "");
     return [wrapHud(menu.title)[0], status, ...rows, ...description,
-        `${hint}${count && wrapHud(detail || "").length > 2 ? "   X   Details" : ""}`, footer].join("\n");
+        hint, footer].join("\n");
 }

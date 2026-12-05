@@ -109,6 +109,14 @@ bool ngon_quickjs_read_point_field(JSValueConst object, JSAtom field, JSAtom x, 
     return property && ngon_quickjs_read_point(property->u.value, x, y, px, py);
 }
 
+bool ngon_quickjs_read_bounds(JSValueConst body, JSAtom bounds, JSAtom min, JSAtom max, JSAtom x, JSAtom y,
+    Point *lower, Point *upper)
+{
+    const JSProperty *property = own_data_property(body, bounds, false);
+    return property && ngon_quickjs_read_point_field(property->u.value, min, x, y, &lower->x, &lower->y) &&
+        ngon_quickjs_read_point_field(property->u.value, max, x, y, &upper->x, &upper->y);
+}
+
 bool ngon_quickjs_read_number(JSValueConst object, JSAtom field, double *value)
 {
     const JSProperty *property = own_data_property(object, field, false);

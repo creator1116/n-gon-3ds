@@ -4,6 +4,7 @@
 #include <float.h>
 #include <math.h>
 #include <stdbool.h>
+#include <string.h>
 
 enum { MAX_NATIVE_VERTICES = 96 };
 enum { POLYGON_SLOTS = 512, POLYGON_POINTS = 6144 };
@@ -885,6 +886,10 @@ static JSValue solve_joint(JSContext *ctx, JSValueConst self, int argc, JSValueC
 
 static bool body_overlaps(JSContext *ctx, JSValueConst body, Point target_min, Point target_max)
 {
+    Point lower, upper;
+    if (ngon_quickjs_read_bounds(body, solver_atoms[BOUNDS], min_atom, max_atom, x_atom, y_atom, &lower, &upper)) {
+        return lower.x <= target_max.x && upper.x >= target_min.x && upper.y >= target_min.y && lower.y <= target_max.y;
+    }
     JSValue bounds = JS_GetProperty(ctx, body, solver_atoms[BOUNDS]);
     JSValue min = JS_GetProperty(ctx, bounds, min_atom);
     JSValue max = JS_GetProperty(ctx, bounds, max_atom);
@@ -1124,15 +1129,38 @@ static JSValue query_region(JSContext *ctx, JSValueConst self, int argc, JSValue
     return result;
 }
 
-static SolverBody *solver_body(JSContext *ctx, SolverBody *bodies, uint32_t *count, JSValue object)
+typedef struct {
+    void *key;
+    uint32_t index;
+} BodyIndex;
+
+static uint32_t body_index_size(uint32_t pairs)
 {
-    for (uint32_t i = 0; i < *count; ++i) {
-        if (JS_VALUE_GET_PTR(bodies[i].object) == JS_VALUE_GET_PTR(object)) {
-            JS_FreeValue(ctx, object);
-            return &bodies[i];
-        }
+    uint32_t size = 4;
+    while (size < pairs * 4) size *= 2;
+    return size;
+}
+
+static BodyIndex *body_index_slot(BodyIndex *index, uint32_t mask, JSValueConst object)
+{
+    void *key = JS_VALUE_GET_PTR(object);
+    const uintptr_t address = (uintptr_t)key;
+    uint32_t slot = ((address >> 4) ^ (address >> 12)) & mask;
+    while (index[slot].index && index[slot].key != key) slot = (slot + 1) & mask;
+    index[slot].key = key;
+    return &index[slot];
+}
+
+static SolverBody *solver_body(JSContext *ctx, SolverBody *bodies, uint32_t *count,
+    BodyIndex *lookup, uint32_t mask, JSValue object)
+{
+    BodyIndex *slot = body_index_slot(lookup, mask, object);
+    if (slot->index) {
+        JS_FreeValue(ctx, object);
+        return &bodies[slot->index - 1];
     }
     SolverBody *body = &bodies[(*count)++];
+    slot->index = *count;
     body->object = object;
     body->position = solver_point(ctx, object, POSITION);
     body->previous_vector = JS_GetProperty(ctx, object, solver_atoms[PREVIOUS]);
@@ -1147,15 +1175,15 @@ static SolverBody *solver_body(JSContext *ctx, SolverBody *bodies, uint32_t *cou
 }
 
 static bool solver_pair(JSContext *ctx, SolverPair *pair, SolverBody *bodies, uint32_t *body_count,
-    JSValueConst object, double scale, double friction_multiplier)
+    BodyIndex *lookup, uint32_t mask, JSValueConst object, double scale, double friction_multiplier)
 {
     JSValue contacts = JS_GetProperty(ctx, object, solver_atoms[CONTACTS]);
     uint32_t count = count_values(ctx, contacts);
     if (!count || count > 2) { JS_FreeValue(ctx, contacts); return false; }
     JSValue collision = JS_GetProperty(ctx, object, solver_atoms[COLLISION]);
     pair->contact_count = count;
-    pair->a = solver_body(ctx, bodies, body_count, JS_GetProperty(ctx, collision, solver_atoms[PARENT_A]));
-    pair->b = solver_body(ctx, bodies, body_count, JS_GetProperty(ctx, collision, solver_atoms[PARENT_B]));
+    pair->a = solver_body(ctx, bodies, body_count, lookup, mask, JS_GetProperty(ctx, collision, solver_atoms[PARENT_A]));
+    pair->b = solver_body(ctx, bodies, body_count, lookup, mask, JS_GetProperty(ctx, collision, solver_atoms[PARENT_B]));
     pair->normal = solver_point(ctx, collision, NORMAL);
     pair->tangent = solver_point(ctx, collision, TANGENT);
     pair->separation = read_number(ctx, object, solver_atoms[SEPARATION]);
@@ -1270,9 +1298,12 @@ static JSValue solve_velocity(JSContext *ctx, JSValueConst self, int argc, JSVal
     const unsigned rounds = (unsigned)number(ctx, args[2]);
     if (!count || !rounds) return JS_TRUE;
     if (count > 1024 || rounds > 16) return JS_FALSE;
+    const uint32_t index_size = body_index_size(count);
     SolverPair *pairs = js_malloc(ctx, count * sizeof(*pairs));
-    SolverBody *bodies = js_malloc(ctx, count * 2 * sizeof(*bodies));
+    SolverBody *bodies = js_malloc(ctx, count * 2 * sizeof(*bodies) + index_size * sizeof(BodyIndex));
     if (!pairs || !bodies) { js_free(ctx, pairs); js_free(ctx, bodies); return JS_EXCEPTION; }
+    BodyIndex *lookup = (BodyIndex *)(bodies + count * 2);
+    memset(lookup, 0, index_size * sizeof(*lookup));
     double scale = number(ctx, args[1]);
     scale *= scale;
     const double resting_normal = number(ctx, args[3]) * scale;
@@ -1283,7 +1314,8 @@ static JSValue solve_velocity(JSContext *ctx, JSValueConst self, int argc, JSVal
     for (uint32_t i = 0; i < count && supported; ++i) {
         JSValue pair = JS_GetPropertyUint32(ctx, args[0], i);
         if (solver_flag(ctx, pair, ACTIVE) && !solver_flag(ctx, pair, SENSOR)) {
-            supported = solver_pair(ctx, &pairs[pair_count], bodies, &body_count, pair, scale, friction_multiplier);
+            supported = solver_pair(ctx, &pairs[pair_count], bodies, &body_count, lookup, index_size - 1,
+                pair, scale, friction_multiplier);
             if (supported) ++pair_count;
         }
         JS_FreeValue(ctx, pair);
@@ -1336,6 +1368,7 @@ typedef struct {
 static uint32_t collision_bits(JSContext *ctx, JSValueConst filter, enum SolverField field)
 {
     JSValue value = JS_GetProperty(ctx, filter, solver_atoms[field]);
+    if (JS_VALUE_GET_TAG(value) == JS_TAG_INT) return (uint32_t)JS_VALUE_GET_INT(value);
     uint32_t bits = 0;
     JS_ToUint32(ctx, &bits, value);
     JS_FreeValue(ctx, value);
@@ -1374,14 +1407,19 @@ static JSValue broadphase(JSContext *ctx, JSValueConst self, int argc, JSValueCo
     if (!bodies) return JS_EXCEPTION;
     for (uint32_t i = 0; i < count; ++i) {
         JSValue object = JS_GetPropertyUint32(ctx, args[0], i);
-        JSValue bounds = JS_GetProperty(ctx, object, solver_atoms[BOUNDS]);
-        JSValue min = JS_GetProperty(ctx, bounds, min_atom);
-        JSValue max = JS_GetProperty(ctx, bounds, max_atom);
-        bodies[i] = (SweepBody){.object = object, .min = read_point(ctx, min), .max = read_point(ctx, max),
+        Point lower, upper;
+        if (!ngon_quickjs_read_bounds(object, solver_atoms[BOUNDS], min_atom, max_atom, x_atom, y_atom, &lower, &upper)) {
+            JSValue bounds = JS_GetProperty(ctx, object, solver_atoms[BOUNDS]);
+            JSValue min = JS_GetProperty(ctx, bounds, min_atom);
+            JSValue max = JS_GetProperty(ctx, bounds, max_atom);
+            lower = read_point(ctx, min);
+            upper = read_point(ctx, max);
+            JS_FreeValue(ctx, min);
+            JS_FreeValue(ctx, max);
+            JS_FreeValue(ctx, bounds);
+        }
+        bodies[i] = (SweepBody){.object = object, .min = lower, .max = upper,
             .original_index = i, .fixed = solver_flag(ctx, object, STATIC) || solver_flag(ctx, object, SLEEPING)};
-        JS_FreeValue(ctx, min);
-        JS_FreeValue(ctx, max);
-        JS_FreeValue(ctx, bounds);
     }
     // Preserve the bundled detector's stable X order, including equal bounds.
     for (uint32_t i = 1; i < count; ++i) {
@@ -1395,23 +1433,36 @@ static JSValue broadphase(JSContext *ctx, JSValueConst self, int argc, JSValueCo
     uint16_t next_moving[max_sweep_bodies + 1];
     next_moving[count] = count;
     for (uint32_t i = count; i > 0; --i) next_moving[i - 1] = bodies[i - 1].fixed ? next_moving[i] : i - 1;
-    JSValue result = JS_NewArray(ctx);
-    if (!JS_IsException(result)) {
-        uint32_t pairs = 0;
-        for (uint32_t i = 0; i < count; ++i) {
-            SweepBody *a = &bodies[i];
-            if (a->original_index != i) JS_SetPropertyUint32(ctx, args[0], i, JS_DupValue(ctx, a->object));
-            for (uint32_t j = a->fixed ? next_moving[i + 1] : i + 1; j < count;
-                j = a->fixed ? next_moving[j + 1] : j + 1) {
-                SweepBody *b = &bodies[j];
-                if (b->min.x > a->max.x) break;
-                if (a->max.y < b->min.y || a->min.y > b->max.y ||
-                    (filter_pairs && !collision_enabled(ctx, a, b))) continue;
-                JS_SetPropertyUint32(ctx, result, pairs++, JS_DupValue(ctx, a->object));
-                JS_SetPropertyUint32(ctx, result, pairs++, JS_DupValue(ctx, b->object));
+    enum { staged_capacity = 512 };
+    JSValue staged[staged_capacity];
+    JSValue result = JS_UNDEFINED;
+    uint32_t entries = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        SweepBody *a = &bodies[i];
+        if (a->original_index != i) JS_SetPropertyUint32(ctx, args[0], i, JS_DupValue(ctx, a->object));
+        for (uint32_t j = a->fixed ? next_moving[i + 1] : i + 1; j < count;
+            j = a->fixed ? next_moving[j + 1] : j + 1) {
+            SweepBody *b = &bodies[j];
+            if (b->min.x > a->max.x) break;
+            if (a->max.y < b->min.y || a->min.y > b->max.y ||
+                (filter_pairs && !collision_enabled(ctx, a, b))) continue;
+            if (entries < staged_capacity) {
+                staged[entries++] = JS_DupValue(ctx, a->object);
+                staged[entries++] = JS_DupValue(ctx, b->object);
+            } else {
+                if (entries == staged_capacity) result = JS_NewArrayFrom(ctx, entries, staged);
+                if (JS_IsException(result)) goto cleanup;
+                if (JS_SetPropertyUint32(ctx, result, entries++, JS_DupValue(ctx, a->object)) < 0 ||
+                    JS_SetPropertyUint32(ctx, result, entries++, JS_DupValue(ctx, b->object)) < 0) {
+                    JS_FreeValue(ctx, result);
+                    result = JS_EXCEPTION;
+                    goto cleanup;
+                }
             }
         }
     }
+    if (JS_IsUndefined(result)) result = JS_NewArrayFrom(ctx, entries, staged);
+cleanup:
     for (uint32_t i = 0; i < count; ++i) JS_FreeValue(ctx, bodies[i].object);
     if (bodies != local) js_free(ctx, bodies);
     return result;
@@ -1457,15 +1508,15 @@ static JSValue count_position_contacts(JSContext *ctx, JSValueConst self, int ar
 }
 
 static PositionBody *position_body(JSContext *ctx, PositionBody *bodies, uint32_t *count,
-    JSValue object, double dampen)
+    BodyIndex *lookup, uint32_t mask, JSValue object, double dampen)
 {
-    for (uint32_t i = 0; i < *count; ++i) {
-        if (JS_VALUE_GET_PTR(bodies[i].object) == JS_VALUE_GET_PTR(object)) {
-            JS_FreeValue(ctx, object);
-            return &bodies[i];
-        }
+    BodyIndex *slot = body_index_slot(lookup, mask, object);
+    if (slot->index) {
+        JS_FreeValue(ctx, object);
+        return &bodies[slot->index - 1];
     }
     PositionBody *body = &bodies[(*count)++];
+    slot->index = *count;
     body->object = object;
     body->vector = JS_GetProperty(ctx, object, solver_atoms[POSITION_IMPULSE]);
     body->impulse = read_point(ctx, body->vector);
@@ -1483,9 +1534,12 @@ static JSValue solve_position(JSContext *ctx, JSValueConst self, int argc, JSVal
     const unsigned rounds = (unsigned)number(ctx, args[2]);
     if (!count || !rounds) return JS_TRUE;
     if (count > 1024 || rounds > 16) return JS_FALSE;
+    const uint32_t index_size = body_index_size(count);
     PositionPair *pairs = js_malloc(ctx, count * sizeof(*pairs));
-    PositionBody *bodies = js_malloc(ctx, count * 2 * sizeof(*bodies));
+    PositionBody *bodies = js_malloc(ctx, count * 2 * sizeof(*bodies) + index_size * sizeof(BodyIndex));
     if (!pairs || !bodies) { js_free(ctx, pairs); js_free(ctx, bodies); return JS_EXCEPTION; }
+    BodyIndex *lookup = (BodyIndex *)(bodies + count * 2);
+    memset(lookup, 0, index_size * sizeof(*lookup));
     const double time_scale = number(ctx, args[1]);
     const double dampen = number(ctx, args[3]);
     uint32_t pair_count = 0, body_count = 0;
@@ -1498,8 +1552,10 @@ static JSValue solve_position(JSContext *ctx, JSValueConst self, int argc, JSVal
         JSValue collision = JS_GetProperty(ctx, object, solver_atoms[COLLISION]);
         PositionPair *pair = &pairs[pair_count++];
         pair->object = object;
-        pair->a = position_body(ctx, bodies, &body_count, JS_GetProperty(ctx, collision, solver_atoms[PARENT_A]), dampen);
-        pair->b = position_body(ctx, bodies, &body_count, JS_GetProperty(ctx, collision, solver_atoms[PARENT_B]), dampen);
+        pair->a = position_body(ctx, bodies, &body_count, lookup, index_size - 1,
+            JS_GetProperty(ctx, collision, solver_atoms[PARENT_A]), dampen);
+        pair->b = position_body(ctx, bodies, &body_count, lookup, index_size - 1,
+            JS_GetProperty(ctx, collision, solver_atoms[PARENT_B]), dampen);
         pair->normal = solver_point(ctx, collision, NORMAL);
         pair->penetration = solver_point(ctx, collision, PENETRATION);
         pair->slop = read_number(ctx, object, solver_atoms[SLOP]);

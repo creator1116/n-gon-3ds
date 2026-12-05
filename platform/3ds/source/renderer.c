@@ -12,12 +12,13 @@ static plutovg_surface_t *hud_surface;
 static plutovg_canvas_t *hud_canvas;
 static bool top_dirty;
 static bool hud_dirty;
+static bool unscoped_clip;
 static unsigned save_depth;
 static JSClassID path_class;
 static JSClassID paint_class;
 
-enum { NORMAL_RASTER = 0, FAST_RASTER, HALF_RASTER, COMBAT_RASTER, OVERLOAD_RASTER, RASTER_COUNT };
-static const int raster_numerators[RASTER_COUNT] = {8, 6, 5, 4, 3};
+enum { FULL_RASTER = 0, NORMAL_RASTER, FAST_RASTER, HALF_RASTER, COMBAT_RASTER, RASTER_COUNT };
+static const int raster_numerators[RASTER_COUNT] = {10, 8, 6, 5, 4};
 static plutovg_surface_t *raster_surfaces[RASTER_COUNT];
 static plutovg_canvas_t *raster_canvases[RASTER_COUNT];
 static unsigned active_raster, requested_raster;
@@ -43,8 +44,8 @@ bool renderer_init(const char *font_path)
         raster_canvases[i] = plutovg_canvas_create(raster_surfaces[i]);
         if (!raster_canvases[i]) return false;
     }
-    requested_raster = NORMAL_RASTER;
-    select_raster(NORMAL_RASTER);
+    requested_raster = FULL_RASTER;
+    select_raster(FULL_RASTER);
     font = plutovg_font_face_load_from_file(font_path, 0);
     hud_surface = plutovg_surface_create(GAME_HEIGHT, HUD_WIDTH);
     if (hud_surface) hud_canvas = plutovg_canvas_create(hud_surface);
@@ -81,6 +82,11 @@ static void copy_rgb565(plutovg_surface_t *source, uint16_t *framebuffer, size_t
 bool renderer_copy_to_screen(uint16_t *framebuffer)
 {
     if (!top_dirty) return false;
+    if (active_raster == FULL_RASTER) {
+        copy_rgb565(surface, framebuffer, GAME_WIDTH * GAME_HEIGHT);
+        top_dirty = false;
+        return true;
+    }
     const uint32_t *pixels = (const uint32_t *)plutovg_surface_get_data(surface);
     const int numerator = raster_numerators[active_raster];
     int previous = -1;
@@ -92,15 +98,7 @@ bool renderer_copy_to_screen(uint16_t *framebuffer)
         } else {
             const uint32_t *input = pixels + source * raster_height;
             uint16_t *output = framebuffer;
-            if (active_raster == OVERLOAD_RASTER) {
-                for (int row = 0; row < raster_height; row += 3) {
-                    output[0] = output[1] = output[2] = rgb565(input[0]);
-                    output[3] = output[4] = output[5] = output[6] = rgb565(input[1]);
-                    output[7] = output[8] = output[9] = rgb565(input[2]);
-                    input += 3;
-                    output += 10;
-                }
-            } else if (active_raster == COMBAT_RASTER) {
+            if (active_raster == COMBAT_RASTER) {
                 for (int row = 0; row < raster_height; row += 2) {
                     output[0] = output[1] = rgb565(input[0]);
                     output[2] = output[3] = output[4] = rgb565(input[1]);
@@ -296,6 +294,65 @@ static bool set_matrix(JSContext *ctx, JSValueConst array)
     return true;
 }
 
+static uint32_t scale_argb(uint32_t color, unsigned alpha)
+{
+    uint32_t rb = (color & 0xff00ffu) * alpha;
+    uint32_t ag = ((color >> 8) & 0xff00ffu) * alpha;
+    rb = (rb + ((rb >> 8) & 0xff00ffu) + 0x800080u) >> 8;
+    ag += ((ag >> 8) & 0xff00ffu) + 0x800080u;
+    return (rb & 0xff00ffu) | (ag & 0xff00ff00u);
+}
+
+static void solid_span(uint32_t *pixel, unsigned count, uint32_t rgb, unsigned alpha)
+{
+    if (alpha == 255) {
+        const uint32_t opaque = rgb | 0xff000000u;
+        for (unsigned i = 0; i < count; ++i) pixel[i] = opaque;
+    } else if (alpha) {
+        const uint32_t source = scale_argb(rgb | 0xff000000u, alpha);
+        const unsigned remaining = 255 - alpha;
+        for (unsigned i = 0; i < count; ++i) pixel[i] = source + scale_argb(pixel[i], remaining);
+    }
+}
+
+static bool fill_solid_rect(float x, float y, float width, float height, uint32_t rgba, float opacity)
+{
+    plutovg_matrix_t transform;
+    plutovg_canvas_get_matrix(canvas, &transform);
+    // The top surface is rotated for the LCD. Both axis-aligned orientations
+    // still map a game rectangle to an axis-aligned rectangle in memory.
+    if ((transform.a != 0 || transform.d != 0) && (transform.b != 0 || transform.c != 0)) return false;
+    float x0, y0, x1, y1;
+    plutovg_matrix_map(&transform, x, y, &x0, &y0);
+    plutovg_matrix_map(&transform, x + width, y + height, &x1, &y1);
+    if (!isfinite(x0) || !isfinite(y0) || !isfinite(x1) || !isfinite(y1)) return false;
+    const float left = fmaxf(0, fminf(x0, x1));
+    const float top = fmaxf(0, fminf(y0, y1));
+    const float right = fminf(plutovg_surface_get_width(surface), fmaxf(x0, x1));
+    const float bottom = fminf(plutovg_surface_get_height(surface), fmaxf(y0, y1));
+    if (left >= right || top >= bottom || opacity <= 0) return true;
+
+    const int first_x = (int)left, first_y = (int)top;
+    const int last_x = (int)ceilf(right) - 1, last_y = (int)ceilf(bottom) - 1;
+    const float first_coverage = fminf(first_x + 1, right) - left;
+    const float last_coverage = right - last_x;
+    const uint32_t rgb = rgba >> 8;
+    const float alpha = (rgba & 255u) * fminf(opacity, 1);
+    const int stride = plutovg_surface_get_stride(surface) / sizeof(uint32_t);
+    uint32_t *pixels = (uint32_t *)plutovg_surface_get_data(surface);
+    for (int row = first_y; row <= last_y; ++row) {
+        uint32_t *pixel = pixels + row * stride + first_x;
+        const float coverage = fminf(row + 1, bottom) - fmaxf(row, top);
+        const float row_alpha = coverage * alpha;
+        solid_span(pixel, 1, rgb, (unsigned)(row_alpha * first_coverage + 0.5f));
+        if (last_x > first_x) {
+            solid_span(pixel + 1, last_x - first_x - 1, rgb, (unsigned)(row_alpha + 0.5f));
+            solid_span(pixel + last_x - first_x, 1, rgb, (unsigned)(row_alpha * last_coverage + 0.5f));
+        }
+    }
+    return true;
+}
+
 static bool load_path(JSContext *ctx, JSValueConst array, size_t limit, plutovg_path_t *output)
 {
     size_t offset, bytes, element_size, size;
@@ -441,6 +498,7 @@ JSValue renderer_draw(JSContext *ctx, JSValueConst this_value, int argc, JSValue
         plutovg_canvas_set_fill_rule(canvas, (options & 1)
             ? PLUTOVG_FILL_RULE_EVEN_ODD : PLUTOVG_FILL_RULE_NON_ZERO);
         if (op == 5) {
+            if (!save_depth) unscoped_clip = true;
             if (path) plutovg_canvas_clip_path(canvas, path);
             else plutovg_canvas_clip(canvas);
             break;
@@ -469,12 +527,18 @@ JSValue renderer_draw(JSContext *ctx, JSValueConst this_value, int argc, JSValue
         break;
     case 4:
         while (save_depth) { plutovg_canvas_restore(canvas); --save_depth; }
-        plutovg_canvas_new_path(canvas);
+        if (unscoped_clip) {
+            plutovg_canvas_t *reset = plutovg_canvas_create(surface);
+            if (!reset) return JS_ThrowOutOfMemory(ctx);
+            plutovg_canvas_destroy(canvas);
+            canvas = raster_canvases[active_raster] = reset;
+            unscoped_clip = false;
+        } else plutovg_canvas_new_path(canvas);
         break;
     case 6: {
         if (argc < 2) return JS_ThrowTypeError(ctx, "missing clear color");
         // Change surfaces only at a full-screen clear with no retained clip.
-        if (!save_depth && active_raster != requested_raster) select_raster(requested_raster);
+        if (!save_depth && !unscoped_clip && active_raster != requested_raster) select_raster(requested_raster);
         plutovg_color_t background = color(ctx, args[1]);
         plutovg_surface_clear(surface, &background);
         top_dirty = true;
@@ -483,17 +547,23 @@ JSValue renderer_draw(JSContext *ctx, JSValueConst this_value, int argc, JSValue
     case 7: case 8: case 9:
         if (argc < (op == 9 ? 3 : 11)) return JS_ThrowTypeError(ctx, "invalid text arguments");
         return draw_text(ctx, op, args);
-    case 10:
+    case 10: {
         if (argc < 9) return JS_ThrowTypeError(ctx, "invalid rectangle arguments");
         if (!set_matrix(ctx, args[5])) return JS_EXCEPTION;
-        set_paint(ctx, args[6]);
-        plutovg_canvas_set_opacity(canvas, number(ctx, args[7]));
-        plutovg_canvas_set_operator(canvas, number(ctx, args[8]) == 2
-            ? PLUTOVG_OPERATOR_DST_OUT : PLUTOVG_OPERATOR_SRC_OVER);
-        plutovg_canvas_fill_rect(canvas, number(ctx, args[1]), number(ctx, args[2]),
-            number(ctx, args[3]), number(ctx, args[4]));
+        const float x = number(ctx, args[1]), y = number(ctx, args[2]);
+        const float width = number(ctx, args[3]), height = number(ctx, args[4]);
+        const float opacity = number(ctx, args[7]);
+        const bool erase = number(ctx, args[8]) == 2;
+        uint32_t rgba;
         top_dirty = true;
+        if (!save_depth && !unscoped_clip && !erase && JS_IsNumber(args[6]) && JS_ToUint32(ctx, &rgba, args[6]) == 0 &&
+            fill_solid_rect(x, y, width, height, rgba, opacity)) break;
+        set_paint(ctx, args[6]);
+        plutovg_canvas_set_opacity(canvas, opacity);
+        plutovg_canvas_set_operator(canvas, erase ? PLUTOVG_OPERATOR_DST_OUT : PLUTOVG_OPERATOR_SRC_OVER);
+        plutovg_canvas_fill_rect(canvas, x, y, width, height);
         break;
+    }
     case 11: {
         if (argc < 2) return JS_ThrowTypeError(ctx, "invalid color argument");
         const plutovg_color_t rgba = color(ctx, args[1]);

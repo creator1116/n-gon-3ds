@@ -265,10 +265,27 @@ static void add_function(JSContext *ctx, JSValueConst object, const char *name,
     JS_SetPropertyStr(ctx, object, name, JS_NewCFunction(ctx, function, name, parameters));
 }
 
+static JSValue cpu_status(JSContext *ctx, JSValueConst self, int argc, JSValueConst *args)
+{
+    (void)self; (void)argc; (void)args;
+    // Luma's read-only New 3DS clock and cache queries. Stock firmware and
+    // emulators may return no information for these selectors.
+    s64 mhz = 0, cache = 0;
+    if (R_FAILED(svcGetSystemInfo(&mhz, 0x10001, 0)) || (mhz != 268 && mhz != 536 && mhz != 804)) {
+        return JS_UNDEFINED;
+    }
+    char status[40];
+    if (R_SUCCEEDED(svcGetSystemInfo(&cache, 0x10001, 2))) {
+        snprintf(status, sizeof(status), "CPU %ld MHz   L2 cache %s", (long)mhz, cache ? "on" : "off");
+    } else snprintf(status, sizeof(status), "CPU %ld MHz", (long)mhz);
+    return JS_NewString(ctx, status);
+}
+
 static bool setup_game(JSContext *ctx, JSValueConst global)
 {
     physics_install(ctx, global);
     add_function(ctx, global, "__clock", clock_ms, 0);
+    add_function(ctx, global, "__cpuStatus", cpu_status, 0);
     add_function(ctx, global, "__loadScript", load_script, 1);
     JS_SetPropertyStr(ctx, global, "__readSave", JS_NewCFunctionMagic(ctx, read_saves, "__readSave", 0, JS_CFUNC_generic_magic, 0));
     JS_SetPropertyStr(ctx, global, "__writeSave", JS_NewCFunctionMagic(ctx, write_saves, "__writeSave", 1, JS_CFUNC_generic_magic, 0));
@@ -323,6 +340,10 @@ int main(void)
     clock_start = svcGetSystemTick();
     bool new_model = false;
     APT_CheckNew3DS(&new_model);
+    if (!new_model && R_SUCCEEDED(ptmSysmInit())) {
+        PTMSYSM_CheckNew3DS(&new_model);
+        ptmSysmExit();
+    }
     if (new_model) osSetSpeedupEnable(true);
     bool extended_input = new_model && R_SUCCEEDED(irrstInit());
     bool romfs_ready = R_SUCCEEDED(romfsInit());

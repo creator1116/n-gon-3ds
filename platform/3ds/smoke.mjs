@@ -237,6 +237,28 @@ if (!tutorial) {
     evaluate("powerUps.research.count = 2; powerUps.tech.effect()");
     await settle();
     assert.ok(evaluate("activeMenu().items.length") > 1);
+    evaluate(`(() => {
+        const container = document.createElement("div");
+        const description = Array.from({ length: 24 }, (_, i) =>
+            "Wide flywheel assemblies improve rotational feedback stage " + (i + 1) + ".").join("<br>");
+        container.innerHTML = powerUps.card("Test tech", description + "<br>Final calibration step.", "");
+        container.firstElementChild.title = "Short tooltip";
+        openMenu(() => menuPage(container, "Tech description test", [elementMenuItem(container.firstElementChild)]));
+    })()`);
+    await frame();
+    assert.match(hud, /…/);
+    assert.match(hud, /X\s+Full description/);
+    await frame(0, 4);
+    assert.match(hud, /Page 1 of \d+/);
+    assert.match(hud, /rotational feedback\s+stage\s+1\./);
+    const firstPage = hud;
+    for (let i = 0; i < 12 && !hud.includes("Final calibration step."); ++i) await frame(0, 128);
+    assert.match(hud, /Final calibration step\./);
+    assert.notEqual(hud, firstPage);
+    assert.ok(hud.split("\n").length <= 14);
+    await frame(0, 2);
+    assert.match(hud, /^Tech description test/);
+    await frame(0, 2);
     await select("research");
     assert.equal(evaluate("powerUps.research.count"), 1);
     await settle();

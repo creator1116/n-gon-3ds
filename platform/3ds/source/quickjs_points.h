@@ -33,6 +33,8 @@ static inline void ngon_extend_point_bounds(Point point, Point *minimum, Point *
     if (point.y > maximum->y) maximum->y = point.y;
 }
 bool ngon_quickjs_read_point_field(JSValueConst object, JSAtom field, JSAtom x, JSAtom y, double *px, double *py);
+bool ngon_quickjs_read_bounds(JSValueConst body, JSAtom bounds, JSAtom min, JSAtom max, JSAtom x, JSAtom y,
+    Point *lower, Point *upper);
 bool ngon_quickjs_read_number(JSValueConst object, JSAtom field, double *value);
 bool ngon_quickjs_write_number(JSValueConst object, JSAtom field, double value);
 bool ngon_quickjs_read_flag(JSValueConst object, JSAtom field, bool *value);
