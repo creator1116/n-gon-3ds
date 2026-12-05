@@ -8,6 +8,7 @@
 
 enum { MAX_NATIVE_VERTICES = 96 };
 enum { POLYGON_SLOTS = 512, POLYGON_POINTS = 6144 };
+enum { PAIR_KEY_SLOTS = 1024 };
 
 typedef struct { const Point *points; uint32_t length; unsigned cache_slot; } Polygon;
 typedef struct { double min, max; } Projection;
@@ -22,11 +23,13 @@ typedef struct {
     bool bounds_ready;
 } CachedPolygon;
 typedef struct { const void *key; JSValue body; ContactShape shape; } CachedContact;
+typedef struct { uint32_t low, high; JSAtom atom; } CachedPairKey;
 
 static Point polygon_points[POLYGON_POINTS];
 static Projection polygon_projections[POLYGON_POINTS];
 static CachedPolygon polygons[POLYGON_SLOTS];
 static CachedContact contact_shapes[POLYGON_SLOTS];
+static CachedPairKey pair_keys[PAIR_KEY_SLOTS];
 static uint16_t polygon_slots[POLYGON_SLOTS];
 static uint16_t contact_slots[POLYGON_SLOTS];
 static unsigned polygon_count, point_count, projection_count, contact_count;
@@ -43,7 +46,8 @@ enum SolverField {
     COLLISION_FILTER, CATEGORY, MASK, GROUP, INDEX, BODY_A, BODY_B, POINT_A, POINT_B, ANGLE_A, ANGLE_B,
     LENGTH, STIFFNESS, DAMPING, ANGULAR_STIFFNESS, CONSTRAINT_IMPULSE, ID,
     TIME_UPDATED, DEPTH, PAIR, SUPPORTS, CONTACT_TABLE, VERTEX_BODY, NOT_HOLDABLE,
-    ACCELERATION, MOB_GRAVITY, PAIR_TABLE, COLLIDED, PARENT, FIELD_COUNT
+    ACCELERATION, MOB_GRAVITY, PAIR_TABLE, COLLIDED, PARENT, PAIR_LIST, CONFIRMED,
+    COLLISION_START, COLLISION_ACTIVE, COLLISION_END, FIELD_COUNT
 };
 
 static JSAtom solver_atoms[FIELD_COUNT];
@@ -56,7 +60,8 @@ static const char *solver_names[FIELD_COUNT] = {
     "collisionFilter", "category", "mask", "group", "index", "bodyA", "bodyB", "pointA", "pointB", "angleA", "angleB",
     "length", "stiffness", "damping", "angularStiffness", "constraintImpulse", "id",
     "timeUpdated", "depth", "pair", "supports", "contacts", "body", "isNotHoldable",
-    "accelMag", "g", "table", "collided", "parent",
+    "accelMag", "g", "table", "collided", "parent", "list", "confirmedActive",
+    "collisionStart", "collisionActive", "collisionEnd",
 };
 
 typedef struct {
@@ -285,6 +290,24 @@ static void project(const Point *points, uint32_t count, Point axis, double *min
     *maximum = max;
 }
 
+static void project_polygon(Polygon polygon, Point axis, double *minimum, double *maximum)
+{
+    const CachedPolygon *cached = polygon.cache_slot ? &polygons[polygon.cache_slot - 1] : NULL;
+    if (cached && cached->bounds_ready) {
+        if (axis.y == 0 && (axis.x == 1 || axis.x == -1)) {
+            *minimum = axis.x > 0 ? cached->lower.x : -cached->upper.x;
+            *maximum = axis.x > 0 ? cached->upper.x : -cached->lower.x;
+            return;
+        }
+        if (axis.x == 0 && (axis.y == 1 || axis.y == -1)) {
+            *minimum = axis.y > 0 ? cached->lower.y : -cached->upper.y;
+            *maximum = axis.y > 0 ? cached->upper.y : -cached->lower.y;
+            return;
+        }
+    }
+    project(polygon.points, polygon.length, axis, minimum, maximum);
+}
+
 typedef struct { uint32_t axis; double depth; } AxisOverlap;
 
 static AxisOverlap polygon_overlap(JSContext *ctx, Polygon a, Polygon b, Polygon axes, JSValueConst axis_values)
@@ -307,10 +330,10 @@ static AxisOverlap polygon_overlap(JSContext *ctx, Polygon a, Polygon b, Polygon
             a_min = cached->projections[i].min;
             a_max = cached->projections[i].max;
         } else {
-            project(a.points, a.length, axis, &a_min, &a_max);
+            project_polygon(a, axis, &a_min, &a_max);
             if (cached) cached->projections[cached->projected_count++] = (Projection){a_min, a_max};
         }
-        project(b.points, b.length, axis, &b_min, &b_max);
+        project_polygon(b, axis, &b_min, &b_max);
         double ab = a_max - b_min, ba = b_max - a_min;
         double overlap = ab < ba ? ab : ba;
         if (overlap < best.depth) {
@@ -394,9 +417,10 @@ static bool support_indices(JSContext *ctx, JSValueConst vertices, Polygon polyg
     JSValue best = JS_GetPropertyUint32(ctx, vertices, nearest);
     const double index = read_number(ctx, best, solver_atoms[INDEX]);
     JS_FreeValue(ctx, best);
-    if (!(index >= 0 && index < polygon.length && floor(index) == index)) return false;
-    const uint32_t before = ((uint32_t)index + polygon.length - 1) % polygon.length;
-    const uint32_t after = ((uint32_t)index + 1) % polygon.length;
+    if (!(index >= 0 && index < polygon.length && (uint32_t)index == index)) return false;
+    const uint32_t vertex = (uint32_t)index;
+    const uint32_t before = vertex == 0 ? polygon.length - 1 : vertex - 1;
+    const uint32_t after = vertex + 1 == polygon.length ? 0 : vertex + 1;
     Point a = polygon.points[before], b = polygon.points[after];
     double distance_a = dot(normal, (Point){origin.x - a.x, origin.y - a.y});
     double distance_b = dot(normal, (Point){origin.x - b.x, origin.y - b.y});
@@ -596,22 +620,36 @@ static char *format_body_id(char *end, uint32_t id)
     return end;
 }
 
+static JSAtom cached_pair_key(JSContext *ctx, uint32_t low, uint32_t high)
+{
+    const uint32_t hash = (low * 0x9e3779b1u) ^ (high * 0x85ebca6bu);
+    CachedPairKey *entry = &pair_keys[(hash ^ (hash >> 16)) & (PAIR_KEY_SLOTS - 1)];
+    if (entry->atom != JS_ATOM_NULL && entry->low == low && entry->high == high) return entry->atom;
+
+    char name[23];
+    char *end = name + sizeof(name) - 1;
+    *end = '\0';
+    end = format_body_id(end, high);
+    *--end = 'B';
+    end = format_body_id(end, low);
+    *--end = 'A';
+    const JSAtom atom = JS_NewAtom(ctx, end);
+    if (atom != JS_ATOM_NULL) {
+        JS_FreeAtom(ctx, entry->atom);
+        *entry = (CachedPairKey){low, high, atom};
+    }
+    return atom;
+}
+
 static JSValue find_pair(JSContext *ctx, JSValueConst table, JSValueConst id_function, JSValueConst *bodies,
     const Manifold *contact)
 {
     if (!JS_IsObject(table)) return JS_UNDEFINED;
-    JSAtom key;
     const double low = contact->swap ? contact->id_b : contact->id_a;
     const double high = contact->swap ? contact->id_a : contact->id_b;
+    JSAtom key;
     if (contact->numeric_ids && low >= 0 && high <= UINT32_MAX && low == (uint32_t)low && high == (uint32_t)high) {
-        char name[23];
-        char *end = name + sizeof(name) - 1;
-        *end = '\0';
-        end = format_body_id(end, (uint32_t)high);
-        *--end = 'B';
-        end = format_body_id(end, (uint32_t)low);
-        *--end = 'A';
-        key = JS_NewAtom(ctx, end);
+        key = JS_DupAtom(ctx, cached_pair_key(ctx, (uint32_t)low, (uint32_t)high));
     } else {
         JSValue id = JS_Call(ctx, id_function, JS_UNDEFINED, 2, bodies);
         if (JS_IsException(id)) return id;
@@ -626,7 +664,7 @@ static JSValue find_pair(JSContext *ctx, JSValueConst table, JSValueConst id_fun
 
 static void set_collision_point(JSContext *ctx, JSValueConst hit, enum SolverField field, Point point)
 {
-    JSValue vector = JS_GetProperty(ctx, hit, solver_atoms[field]);
+    JSValue vector = ngon_quickjs_get_field(ctx, hit, solver_atoms[field]);
     write_point(ctx, vector, point);
     JS_FreeValue(ctx, vector);
 }
@@ -637,7 +675,7 @@ static JSValue apply_manifold(JSContext *ctx, JSValueConst table, JSValueConst *
     JSValue pair = find_pair(ctx, table, functions[0], bodies, contact);
     JSValue hit = pair;
     if (!JS_IsException(pair)) {
-        hit = JS_IsObject(pair) ? JS_GetProperty(ctx, pair, solver_atoms[COLLISION])
+        hit = JS_IsObject(pair) ? ngon_quickjs_get_field(ctx, pair, solver_atoms[COLLISION])
             : JS_Call(ctx, functions[1], JS_UNDEFINED, 2, bodies);
         if (!JS_IsException(hit) && !JS_IsObject(pair)) {
             JSValueConst a = bodies[contact->swap], b = bodies[!contact->swap];
@@ -654,11 +692,11 @@ static JSValue apply_manifold(JSContext *ctx, JSValueConst table, JSValueConst *
         return hit;
     }
     const Point normal = contact->normal;
-    JS_SetProperty(ctx, hit, solver_atoms[DEPTH], JS_NewFloat64(ctx, contact->depth));
+    ngon_quickjs_set_field(ctx, hit, solver_atoms[DEPTH], JS_NewFloat64(ctx, contact->depth));
     set_collision_point(ctx, hit, NORMAL, normal);
     set_collision_point(ctx, hit, TANGENT, (Point){-normal.y, normal.x});
     set_collision_point(ctx, hit, PENETRATION, (Point){normal.x * contact->depth, normal.y * contact->depth});
-    JSValue supports = JS_GetProperty(ctx, hit, solver_atoms[SUPPORTS]);
+    JSValue supports = ngon_quickjs_get_field(ctx, hit, solver_atoms[SUPPORTS]);
     for (int i = 0; i < count; ++i) JS_SetPropertyUint32(ctx, supports, i, contact->supports[i]);
     JS_SetProperty(ctx, supports, length_atom, JS_NewInt32(ctx, count));
     JS_FreeValue(ctx, supports);
@@ -675,43 +713,25 @@ static uint32_t part_count(JSContext *ctx, JSValueConst body)
     return count;
 }
 
-static JSValue narrow_pairs(JSContext *ctx, JSValueConst self, int argc, JSValueConst *args)
+static bool append_collision(JSContext *ctx, JSValueConst table, JSValueConst *functions, JSValueConst *values,
+    uint32_t parts_a, uint32_t parts_b, uint32_t *written)
 {
-    (void)self;
-    if (argc < 6) return JS_ThrowTypeError(ctx, "missing Matter.js pair parameters");
-    const uint32_t count = count_values(ctx, args[0]);
-    JSValue table = JS_IsObject(args[1]) ? JS_GetProperty(ctx, args[1], solver_atoms[PAIR_TABLE]) : JS_UNDEFINED;
-    if (JS_IsException(table)) return table;
-    JSValue hits = JS_NewArray(ctx);
-    if (JS_IsException(hits)) { JS_FreeValue(ctx, table); return hits; }
-    uint32_t written = 0;
-    for (uint32_t i = 0; i + 1 < count; i += 2) {
-        JSValue values[] = {JS_GetPropertyUint32(ctx, args[0], i), JS_GetPropertyUint32(ctx, args[0], i + 1), args[1], hits};
-        bool ok = true;
-        if (part_count(ctx, values[0]) == 1 && part_count(ctx, values[1]) == 1) {
-            Manifold contact;
-            const int supports = read_manifold(ctx, values[0], values[1], &contact);
-            JSValue hit = supports < 0 ? JS_Call(ctx, args[4], JS_UNDEFINED, 3, values) : supports > 0 ?
-                apply_manifold(ctx, table, args + 2, values, &contact, supports) : JS_NULL;
-            if (JS_IsException(hit)) ok = false;
-            else if (JS_IsObject(hit)) ok = JS_SetPropertyUint32(ctx, hits, written++, hit) >= 0;
-            else JS_FreeValue(ctx, hit);
-        } else {
-            JSValue resolved = JS_Call(ctx, args[5], JS_UNDEFINED, 4, values);
-            ok = !JS_IsException(resolved);
-            JS_FreeValue(ctx, resolved);
-            written = count_values(ctx, hits);
-        }
-        JS_FreeValue(ctx, values[0]);
-        JS_FreeValue(ctx, values[1]);
-        if (!ok) {
-            JS_FreeValue(ctx, hits);
-            hits = JS_EXCEPTION;
-            break;
-        }
+    if (parts_a == 1 && parts_b == 1) {
+        Manifold contact;
+        const int supports = read_manifold(ctx, values[0], values[1], &contact);
+        if (supports == 0) return true;
+        JSValue hit = supports < 0 ? JS_Call(ctx, functions[2], JS_UNDEFINED, 3, values) :
+            apply_manifold(ctx, table, functions, values, &contact, supports);
+        if (JS_IsException(hit)) return false;
+        if (JS_IsObject(hit)) return JS_SetPropertyUint32(ctx, values[3], (*written)++, hit) >= 0;
+        JS_FreeValue(ctx, hit);
+        return true;
     }
-    JS_FreeValue(ctx, table);
-    return hits;
+    JSValue resolved = JS_Call(ctx, functions[3], JS_UNDEFINED, 4, values);
+    if (JS_IsException(resolved)) return false;
+    JS_FreeValue(ctx, resolved);
+    *written = count_values(ctx, values[3]);
+    return true;
 }
 
 static JSValue find_body_pair(JSContext *ctx, JSValueConst self, int argc, JSValueConst *args)
@@ -728,13 +748,18 @@ static bool pair_materials(JSContext *ctx, JSValueConst a, JSValueConst b, doubl
 {
     static const enum SolverField fields[] = {INVERSE_MASS, FRICTION, STATIC_FRICTION, RESTITUTION, SLOP};
     for (unsigned i = 0; i < sizeof(fields) / sizeof(fields[0]); ++i) {
-        JSValue left = JS_GetProperty(ctx, a, solver_atoms[fields[i]]);
-        JSValue right = JS_GetProperty(ctx, b, solver_atoms[fields[i]]);
-        const bool numeric = JS_IsNumber(left) && JS_IsNumber(right);
-        const double x = numeric ? number(ctx, left) : 0, y = numeric ? number(ctx, right) : 0;
-        JS_FreeValue(ctx, right);
-        JS_FreeValue(ctx, left);
-        if (!numeric) return false;
+        double x, y;
+        if (!ngon_quickjs_read_number(a, solver_atoms[fields[i]], &x) ||
+            !ngon_quickjs_read_number(b, solver_atoms[fields[i]], &y)) {
+            JSValue left = JS_GetProperty(ctx, a, solver_atoms[fields[i]]);
+            JSValue right = JS_GetProperty(ctx, b, solver_atoms[fields[i]]);
+            const bool numeric = JS_IsNumber(left) && JS_IsNumber(right);
+            x = numeric ? number(ctx, left) : 0;
+            y = numeric ? number(ctx, right) : 0;
+            JS_FreeValue(ctx, right);
+            JS_FreeValue(ctx, left);
+            if (!numeric) return false;
+        }
         if (!i) values[i] = x + y;
         else if (i == 1) values[i] = x < y ? x : y;
         else values[i] = x > y ? x : y;
@@ -747,26 +772,29 @@ static JSValue update_pair(JSContext *ctx, JSValueConst self, int argc, JSValueC
     (void)self;
     if (argc < 4) return JS_FALSE;
     JSValueConst pair = args[0], collision = args[1];
-    JSValue supports = JS_GetProperty(ctx, collision, solver_atoms[SUPPORTS]);
-    JSValue a = JS_GetProperty(ctx, collision, solver_atoms[PARENT_A]);
-    JSValue b = JS_GetProperty(ctx, collision, solver_atoms[PARENT_B]);
+    JSValue supports = ngon_quickjs_get_field(ctx, collision, solver_atoms[SUPPORTS]);
+    JSValue a = ngon_quickjs_get_field(ctx, collision, solver_atoms[PARENT_A]);
+    JSValue b = ngon_quickjs_get_field(ctx, collision, solver_atoms[PARENT_B]);
     const uint32_t count = count_values(ctx, supports);
     uint32_t indices[2] = {0};
     JSValue vertices[2] = {JS_UNDEFINED, JS_UNDEFINED};
     double material[5];
     JSValue result = JS_FALSE;
     if (count <= 2 && pair_materials(ctx, a, b, material)) {
-        JSValue body_vertices = JS_GetProperty(ctx, a, solver_atoms[VERTICES]);
-        const uint32_t a_count = count_values(ctx, body_vertices);
-        JS_FreeValue(ctx, body_vertices);
+        uint32_t a_count;
+        if (!ngon_quickjs_array_field_length(a, solver_atoms[VERTICES], &a_count)) {
+            JSValue body_vertices = JS_GetProperty(ctx, a, solver_atoms[VERTICES]);
+            a_count = count_values(ctx, body_vertices);
+            JS_FreeValue(ctx, body_vertices);
+        }
         bool valid = true;
         for (uint32_t i = 0; i < count; ++i) {
             vertices[i] = JS_GetPropertyUint32(ctx, supports, i);
-            JSValue owner = JS_GetProperty(ctx, vertices[i], solver_atoms[VERTEX_BODY]);
+            JSValue owner = ngon_quickjs_get_field(ctx, vertices[i], solver_atoms[VERTEX_BODY]);
             const bool belongs_to_a = JS_IsObject(owner) && JS_VALUE_GET_PTR(owner) == JS_VALUE_GET_PTR(a);
             JS_FreeValue(ctx, owner);
             const double vertex_index = read_number(ctx, vertices[i], solver_atoms[INDEX]);
-            if (!(vertex_index >= 0 && vertex_index <= UINT32_MAX - a_count && floor(vertex_index) == vertex_index)) {
+            if (!(vertex_index >= 0 && vertex_index <= UINT32_MAX - a_count && (uint32_t)vertex_index == vertex_index)) {
                 valid = false;
                 break;
             }
@@ -774,16 +802,16 @@ static JSValue update_pair(JSContext *ctx, JSValueConst self, int argc, JSValueC
         }
         if (valid) {
             static const enum SolverField fields[] = {INVERSE_MASS, FRICTION, STATIC_FRICTION, RESTITUTION, SLOP};
-            JSValue table = JS_GetProperty(ctx, pair, solver_atoms[CONTACT_TABLE]);
-            JSValue active = JS_GetProperty(ctx, pair, solver_atoms[CONTACTS]);
-            JS_SetProperty(ctx, pair, solver_atoms[ACTIVE], JS_TRUE);
-            JS_SetProperty(ctx, pair, solver_atoms[TIME_UPDATED], JS_DupValue(ctx, args[2]));
-            JS_SetProperty(ctx, pair, solver_atoms[COLLISION], JS_DupValue(ctx, collision));
-            JS_SetProperty(ctx, pair, solver_atoms[SEPARATION], JS_GetProperty(ctx, collision, solver_atoms[DEPTH]));
+            JSValue table = ngon_quickjs_get_field(ctx, pair, solver_atoms[CONTACT_TABLE]);
+            JSValue active = ngon_quickjs_get_field(ctx, pair, solver_atoms[CONTACTS]);
+            ngon_quickjs_set_field(ctx, pair, solver_atoms[ACTIVE], JS_TRUE);
+            ngon_quickjs_set_field(ctx, pair, solver_atoms[TIME_UPDATED], JS_DupValue(ctx, args[2]));
+            ngon_quickjs_set_field(ctx, pair, solver_atoms[COLLISION], JS_DupValue(ctx, collision));
+            ngon_quickjs_set_field(ctx, pair, solver_atoms[SEPARATION], ngon_quickjs_get_field(ctx, collision, solver_atoms[DEPTH]));
             for (unsigned i = 0; i < sizeof(fields) / sizeof(fields[0]); ++i) {
-                JS_SetProperty(ctx, pair, solver_atoms[fields[i]], JS_NewFloat64(ctx, material[i]));
+                ngon_quickjs_set_field(ctx, pair, solver_atoms[fields[i]], JS_NewFloat64(ctx, material[i]));
             }
-            JS_SetProperty(ctx, collision, solver_atoms[PAIR], JS_DupValue(ctx, pair));
+            ngon_quickjs_set_field(ctx, collision, solver_atoms[PAIR], JS_DupValue(ctx, pair));
             result = JS_TRUE;
             for (uint32_t i = 0; i < count; ++i) {
                 JSValue contact = JS_GetPropertyUint32(ctx, table, indices[i]);
@@ -809,6 +837,121 @@ static JSValue update_pair(JSContext *ctx, JSValueConst self, int argc, JSValueC
     JS_FreeValue(ctx, b);
     JS_FreeValue(ctx, supports);
     return result;
+}
+
+static JSAtom pair_atom(JSContext *ctx, JSValueConst pair)
+{
+    JSValue id = ngon_quickjs_get_field(ctx, pair, solver_atoms[ID]);
+    if (JS_IsException(id)) return JS_ATOM_NULL;
+    const JSAtom atom = JS_ValueToAtom(ctx, id);
+    JS_FreeValue(ctx, id);
+    return atom;
+}
+
+static bool pair_ended(JSContext *ctx, JSValueConst pair)
+{
+    if (solver_flag(ctx, pair, CONFIRMED)) return false;
+    JSValue collision = ngon_quickjs_get_field(ctx, pair, solver_atoms[COLLISION]);
+    JSValue a = ngon_quickjs_get_field(ctx, collision, solver_atoms[BODY_A]);
+    JSValue b = ngon_quickjs_get_field(ctx, collision, solver_atoms[BODY_B]);
+    const bool static_a = solver_flag(ctx, a, STATIC), static_b = solver_flag(ctx, b, STATIC);
+    const bool ended = (!static_a && !solver_flag(ctx, a, SLEEPING)) ||
+        (!static_b && !solver_flag(ctx, b, SLEEPING)) || (static_a && static_b);
+    JS_FreeValue(ctx, b);
+    JS_FreeValue(ctx, a);
+    JS_FreeValue(ctx, collision);
+    return ended;
+}
+
+static bool update_pairs(JSContext *ctx, JSValueConst *args, JSValueConst table, JSValueConst list,
+    JSValueConst started, JSValueConst active, JSValueConst ended)
+{
+    uint32_t list_count = count_values(ctx, list);
+    const uint32_t collision_count = count_values(ctx, args[1]);
+    if (JS_SetProperty(ctx, started, length_atom, JS_NewInt32(ctx, 0)) < 0 ||
+        JS_SetProperty(ctx, active, length_atom, JS_NewInt32(ctx, 0)) < 0 ||
+        JS_SetProperty(ctx, ended, length_atom, JS_NewInt32(ctx, 0)) < 0) return false;
+    for (uint32_t i = 0; i < list_count; ++i) {
+        JSValue pair = JS_GetPropertyUint32(ctx, list, i);
+        const int result = ngon_quickjs_set_field(ctx, pair, solver_atoms[CONFIRMED], JS_FALSE);
+        JS_FreeValue(ctx, pair);
+        if (result < 0) return false;
+    }
+    uint32_t start_count = 0, active_count = 0;
+    for (uint32_t i = 0; i < collision_count; ++i) {
+        JSValue collision = JS_GetPropertyUint32(ctx, args[1], i);
+        JSValue pair = ngon_quickjs_get_field(ctx, collision, solver_atoms[PAIR]);
+        bool ok = !JS_IsException(pair);
+        if (ok && JS_IsObject(pair)) {
+            const bool was_active = solver_flag(ctx, pair, ACTIVE);
+            ok = JS_SetPropertyUint32(ctx, was_active ? active : started,
+                was_active ? active_count++ : start_count++, JS_DupValue(ctx, pair)) >= 0;
+            if (ok) {
+                JSValue values[] = {pair, collision, args[2], args[5]};
+                JSValue result = update_pair(ctx, JS_UNDEFINED, 4, values);
+                if (JS_IsBool(result) && !JS_VALUE_GET_BOOL(result)) {
+                    result = JS_Call(ctx, args[4], JS_UNDEFINED, 3, values);
+                }
+                ok = !JS_IsException(result);
+                JS_FreeValue(ctx, result);
+            }
+            if (ok) ok = ngon_quickjs_set_field(ctx, pair, solver_atoms[CONFIRMED], JS_TRUE) >= 0;
+        } else if (ok) {
+            JS_FreeValue(ctx, pair);
+            JSValue values[] = {collision, args[2]};
+            pair = JS_Call(ctx, args[3], JS_UNDEFINED, 2, values);
+            const JSAtom key = JS_IsException(pair) ? JS_ATOM_NULL : pair_atom(ctx, pair);
+            ok = key != JS_ATOM_NULL && JS_SetProperty(ctx, table, key, JS_DupValue(ctx, pair)) >= 0;
+            if (key != JS_ATOM_NULL) JS_FreeAtom(ctx, key);
+            if (ok) ok = JS_SetPropertyUint32(ctx, started, start_count++, JS_DupValue(ctx, pair)) >= 0;
+            if (ok) ok = JS_SetPropertyUint32(ctx, list, list_count++, JS_DupValue(ctx, pair)) >= 0;
+        }
+        JS_FreeValue(ctx, pair);
+        JS_FreeValue(ctx, collision);
+        if (!ok) return false;
+    }
+    uint32_t kept = 0, end_count = 0;
+    for (uint32_t i = 0; i < list_count; ++i) {
+        JSValue pair = JS_GetPropertyUint32(ctx, list, i);
+        bool ok = true;
+        if (pair_ended(ctx, pair)) {
+            JSValue contacts = ngon_quickjs_get_field(ctx, pair, solver_atoms[CONTACTS]);
+            ok = ngon_quickjs_set_field(ctx, pair, solver_atoms[ACTIVE], JS_FALSE) >= 0 &&
+                JS_SetProperty(ctx, contacts, length_atom, JS_NewInt32(ctx, 0)) >= 0;
+            JS_FreeValue(ctx, contacts);
+            if (ok) ok = JS_SetPropertyUint32(ctx, ended, end_count++, JS_DupValue(ctx, pair)) >= 0;
+            if (ok) {
+                const JSAtom key = pair_atom(ctx, pair);
+                ok = key != JS_ATOM_NULL && JS_DeleteProperty(ctx, table, key, 0) >= 0;
+                if (key != JS_ATOM_NULL) JS_FreeAtom(ctx, key);
+            }
+        } else {
+            if (kept != i) ok = JS_SetPropertyUint32(ctx, list, kept, JS_DupValue(ctx, pair)) >= 0;
+            ++kept;
+        }
+        JS_FreeValue(ctx, pair);
+        if (!ok) return false;
+    }
+    return kept == list_count || JS_SetProperty(ctx, list, length_atom, JS_NewUint32(ctx, kept)) >= 0;
+}
+
+static JSValue update_pair_list(JSContext *ctx, JSValueConst self, int argc, JSValueConst *args)
+{
+    (void)self;
+    if (argc < 6) return JS_ThrowTypeError(ctx, "missing Matter.js pair update parameters");
+    JSValue table = ngon_quickjs_get_field(ctx, args[0], solver_atoms[PAIR_TABLE]);
+    JSValue list = ngon_quickjs_get_field(ctx, args[0], solver_atoms[PAIR_LIST]);
+    JSValue started = ngon_quickjs_get_field(ctx, args[0], solver_atoms[COLLISION_START]);
+    JSValue active = ngon_quickjs_get_field(ctx, args[0], solver_atoms[COLLISION_ACTIVE]);
+    JSValue ended = ngon_quickjs_get_field(ctx, args[0], solver_atoms[COLLISION_END]);
+    const bool ok = !JS_IsException(table) && !JS_IsException(list) && !JS_IsException(started) &&
+        !JS_IsException(active) && !JS_IsException(ended) && update_pairs(ctx, args, table, list, started, active, ended);
+    JS_FreeValue(ctx, table);
+    JS_FreeValue(ctx, list);
+    JS_FreeValue(ctx, started);
+    JS_FreeValue(ctx, active);
+    JS_FreeValue(ctx, ended);
+    return ok ? JS_UNDEFINED : JS_EXCEPTION;
 }
 
 static void write_number(JSContext *ctx, JSValueConst body, enum SolverField field, double value)
@@ -1620,7 +1763,7 @@ static JSValue solve_velocity(JSContext *ctx, JSValueConst self, int argc, JSVal
 typedef struct {
     JSValue object;
     Point min, max;
-    uint32_t original_index, category, mask;
+    uint32_t original_index, category, mask, parts;
     double group;
     bool fixed, filter_loaded;
 } SweepBody;
@@ -1660,11 +1803,23 @@ static JSValue broadphase(JSContext *ctx, JSValueConst self, int argc, JSValueCo
     if (argc < 1) return JS_ThrowTypeError(ctx, "missing Matter.js detector bodies");
     const uint32_t count = count_values(ctx, args[0]);
     const bool filter_pairs = argc > 1 && JS_ToBool(ctx, args[1]) > 0;
+    const bool resolve_contacts = argc >= 7;
     enum { max_sweep_bodies = 1024 };
     if (count > max_sweep_bodies) return JS_UNDEFINED;
     SweepBody local[128];
     SweepBody *bodies = count <= 128 ? local : js_malloc(ctx, count * sizeof(*bodies));
     if (!bodies) return JS_EXCEPTION;
+    JSValue table = JS_UNDEFINED;
+    JSValue result = JS_UNDEFINED;
+    if (resolve_contacts) {
+        table = JS_IsObject(args[2]) ? ngon_quickjs_get_field(ctx, args[2], solver_atoms[PAIR_TABLE]) : JS_UNDEFINED;
+        result = JS_IsException(table) ? JS_EXCEPTION : JS_NewArray(ctx);
+        if (JS_IsException(result)) {
+            JS_FreeValue(ctx, table);
+            if (bodies != local) js_free(ctx, bodies);
+            return result;
+        }
+    }
     for (uint32_t i = 0; i < count; ++i) {
         JSValue object = JS_GetPropertyUint32(ctx, args[0], i);
         Point lower, upper;
@@ -1688,6 +1843,9 @@ static JSValue broadphase(JSContext *ctx, JSValueConst self, int argc, JSValueCo
         for (; j > 0 && bodies[j - 1].min.x > body.min.x; --j) bodies[j] = bodies[j - 1];
         bodies[j] = body;
     }
+    for (uint32_t i = 0; i < count; ++i) {
+        if (bodies[i].original_index != i) JS_SetPropertyUint32(ctx, args[0], i, JS_DupValue(ctx, bodies[i].object));
+    }
     // Fixed bodies collide only with moving ones. Skip fixed runs in X order
     // so the engine still receives every contact in the original order.
     uint16_t next_moving[max_sweep_bodies + 1];
@@ -1695,18 +1853,25 @@ static JSValue broadphase(JSContext *ctx, JSValueConst self, int argc, JSValueCo
     for (uint32_t i = count; i > 0; --i) next_moving[i - 1] = bodies[i - 1].fixed ? next_moving[i] : i - 1;
     enum { staged_capacity = 512 };
     JSValue staged[staged_capacity];
-    JSValue result = JS_UNDEFINED;
     uint32_t entries = 0;
     for (uint32_t i = 0; i < count; ++i) {
         SweepBody *a = &bodies[i];
-        if (a->original_index != i) JS_SetPropertyUint32(ctx, args[0], i, JS_DupValue(ctx, a->object));
         for (uint32_t j = a->fixed ? next_moving[i + 1] : i + 1; j < count;
             j = a->fixed ? next_moving[j + 1] : j + 1) {
             SweepBody *b = &bodies[j];
             if (b->min.x > a->max.x) break;
             if (a->max.y < b->min.y || a->min.y > b->max.y ||
                 (filter_pairs && !collision_enabled(ctx, a, b))) continue;
-            if (entries < staged_capacity) {
+            if (resolve_contacts) {
+                if (!a->parts) a->parts = part_count(ctx, a->object);
+                if (!b->parts) b->parts = part_count(ctx, b->object);
+                JSValue values[] = {a->object, b->object, args[2], result};
+                if (!append_collision(ctx, table, args + 3, values, a->parts, b->parts, &entries)) {
+                    JS_FreeValue(ctx, result);
+                    result = JS_EXCEPTION;
+                    goto cleanup;
+                }
+            } else if (entries < staged_capacity) {
                 staged[entries++] = JS_DupValue(ctx, a->object);
                 staged[entries++] = JS_DupValue(ctx, b->object);
             } else {
@@ -1723,6 +1888,7 @@ static JSValue broadphase(JSContext *ctx, JSValueConst self, int argc, JSValueCo
     }
     if (JS_IsUndefined(result)) result = JS_NewArrayFrom(ctx, entries, staged);
 cleanup:
+    JS_FreeValue(ctx, table);
     for (uint32_t i = 0; i < count; ++i) JS_FreeValue(ctx, bodies[i].object);
     if (bodies != local) js_free(ctx, bodies);
     return result;
@@ -1971,9 +2137,9 @@ void physics_install(JSContext *ctx, JSValueConst global)
     JS_SetPropertyStr(ctx, global, "__containsMatterPoint", JS_NewCFunction(ctx, contains_point, "__containsMatterPoint", 2));
     JS_SetPropertyStr(ctx, global, "__findMatterSupports", JS_NewCFunction(ctx, find_supports, "__findMatterSupports", 5));
     JS_SetPropertyStr(ctx, global, "__matterContact", JS_NewCFunction(ctx, collision_contact, "__matterContact", 3));
-    JS_SetPropertyStr(ctx, global, "__narrowMatterPairs", JS_NewCFunction(ctx, narrow_pairs, "__narrowMatterPairs", 6));
     JS_SetPropertyStr(ctx, global, "__findMatterBodyPair", JS_NewCFunction(ctx, find_body_pair, "__findMatterBodyPair", 4));
     JS_SetPropertyStr(ctx, global, "__updateMatterPair", JS_NewCFunction(ctx, update_pair, "__updateMatterPair", 4));
+    JS_SetPropertyStr(ctx, global, "__updateMatterPairs", JS_NewCFunction(ctx, update_pair_list, "__updateMatterPairs", 6));
     JS_SetPropertyStr(ctx, global, "__cacheMatterPolygons", JS_NewCFunction(ctx, cache_polygons, "__cacheMatterPolygons", 1));
     JS_SetPropertyStr(ctx, global, "__solveMatterVelocity", JS_NewCFunction(ctx, solve_velocity, "__solveMatterVelocity", 7));
     JS_SetPropertyStr(ctx, global, "__countMatterPositionContacts", JS_NewCFunction(ctx, count_position_contacts, "__countMatterPositionContacts", 1));
@@ -1992,6 +2158,10 @@ void physics_destroy(JSContext *ctx)
 {
     clear_polygon_cache(ctx);
     polygon_cache_enabled = false;
+    for (unsigned i = 0; i < PAIR_KEY_SLOTS; ++i) {
+        JS_FreeAtom(ctx, pair_keys[i].atom);
+        pair_keys[i].atom = JS_ATOM_NULL;
+    }
     JS_FreeAtom(ctx, x_atom);
     JS_FreeAtom(ctx, y_atom);
     JS_FreeAtom(ctx, min_atom);

@@ -23,10 +23,21 @@ function installNativePhysics() {
     installNativeSolvers();
     installNativeQueries();
     const originalPairUpdate = Matter.Pair.update;
+    const originalPairCreate = Matter.Pair.create;
+    const originalPairSetActive = Matter.Pair.setActive;
+    const originalPairsUpdate = Matter.Pairs.update;
     const originalContactCreate = Matter.Contact.create;
     Matter.Pair.update = (pair, collision, time) => {
         if (Matter.Contact.create !== originalContactCreate ||
             !__updateMatterPair(pair, collision, time, originalContactCreate)) originalPairUpdate(pair, collision, time);
+    };
+    const nativePairUpdate = Matter.Pair.update;
+    Matter.Pairs.update = (pairs, collisions, time) => {
+        if (Matter.Pair.update === nativePairUpdate && Matter.Pair.create === originalPairCreate &&
+            Matter.Pair.setActive === originalPairSetActive && Matter.Contact.create === originalContactCreate) {
+            return __updateMatterPairs(pairs, collisions, time, originalPairCreate, originalPairUpdate, originalContactCreate);
+        }
+        return originalPairsUpdate(pairs, collisions, time);
     };
     const constraint = Matter.Constraint;
     const wakeBody = body => Matter.Sleeping.set(body, false);
@@ -49,8 +60,6 @@ function installNativePhysics() {
 
     Matter.Detector.collisions = detector => {
         const filtered = Matter.Detector.canCollide === bundledFilter;
-        const candidates = __detectMatterPairs(detector.bodies, filtered);
-        if (!candidates) return originalDetector(detector);
         // The bundled detector never moves vertices while testing this list.
         const immutable = filtered && collision.collides === bundledCollision && collision.create === bundledCreate &&
             Matter.Pair.id === bundledPairId && collision._overlapAxes === nativeOverlap &&
@@ -59,11 +68,14 @@ function installNativePhysics() {
         if (immutable) {
             __cacheMatterPolygons(true);
             try {
-                return __narrowMatterPairs(candidates, detector.pairs, bundledPairId, bundledCreate, bundledCollision, resolveParts);
+                return __detectMatterPairs(detector.bodies, true, detector.pairs,
+                    bundledPairId, bundledCreate, bundledCollision, resolveParts) ?? originalDetector(detector);
             } finally {
                 __cacheMatterPolygons(false);
             }
         }
+        const candidates = __detectMatterPairs(detector.bodies, filtered);
+        if (!candidates) return originalDetector(detector);
         return resolveMatterCandidates(detector, candidates, filtered);
     };
 

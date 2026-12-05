@@ -109,6 +109,20 @@ bool ngon_quickjs_array_field_length(JSValueConst object, JSAtom field, uint32_t
     return property && ngon_quickjs_array_length(property->u.value, length);
 }
 
+JSValue ngon_quickjs_get_field(JSContext *ctx, JSValueConst object, JSAtom field)
+{
+    const JSProperty *property = own_data_property(object, field, false);
+    return property ? JS_DupValue(ctx, property->u.value) : JS_GetProperty(ctx, object, field);
+}
+
+int ngon_quickjs_set_field(JSContext *ctx, JSValueConst object, JSAtom field, JSValue value)
+{
+    JSProperty *property = own_data_property(object, field, true);
+    if (!property) return JS_SetProperty(ctx, object, field, value);
+    set_value(ctx, &property->u.value, value);
+    return 1;
+}
+
 bool ngon_quickjs_read_point_field(JSValueConst object, JSAtom field, JSAtom x, JSAtom y, double *px, double *py)
 {
     const JSProperty *property = own_data_property(object, field, false);

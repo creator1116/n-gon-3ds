@@ -9,6 +9,8 @@ bool ngon_quickjs_read_point(JSValueConst object, JSAtom x, JSAtom y, double *px
 bool ngon_quickjs_write_point(JSValueConst object, JSAtom x, JSAtom y, double px, double py);
 bool ngon_quickjs_array_length(JSValueConst array, uint32_t *length);
 bool ngon_quickjs_array_field_length(JSValueConst object, JSAtom field, uint32_t *length);
+JSValue ngon_quickjs_get_field(JSContext *ctx, JSValueConst object, JSAtom field);
+int ngon_quickjs_set_field(JSContext *ctx, JSValueConst object, JSAtom field, JSValue value);
 uint32_t ngon_quickjs_read_points(JSValueConst array, JSAtom x, JSAtom y, Point *points, uint32_t count);
 uint32_t ngon_quickjs_move_points(JSValueConst array, JSAtom x, JSAtom y, uint32_t count,
     Point movement, Point origin, double cosine, double sine, bool turn, Point *minimum, Point *maximum);
