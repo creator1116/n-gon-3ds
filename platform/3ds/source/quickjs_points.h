@@ -8,6 +8,7 @@ typedef struct { double x, y; } Point;
 bool ngon_quickjs_read_point(JSValueConst object, JSAtom x, JSAtom y, double *px, double *py);
 bool ngon_quickjs_write_point(JSValueConst object, JSAtom x, JSAtom y, double px, double py);
 bool ngon_quickjs_array_length(JSValueConst array, uint32_t *length);
+bool ngon_quickjs_array_field_length(JSValueConst object, JSAtom field, uint32_t *length);
 uint32_t ngon_quickjs_read_points(JSValueConst array, JSAtom x, JSAtom y, Point *points, uint32_t count);
 uint32_t ngon_quickjs_move_points(JSValueConst array, JSAtom x, JSAtom y, uint32_t count,
     Point movement, Point origin, double cosine, double sine, bool turn, Point *minimum, Point *maximum);
@@ -35,6 +36,10 @@ static inline void ngon_extend_point_bounds(Point point, Point *minimum, Point *
 bool ngon_quickjs_read_point_field(JSValueConst object, JSAtom field, JSAtom x, JSAtom y, double *px, double *py);
 bool ngon_quickjs_read_bounds(JSValueConst body, JSAtom bounds, JSAtom min, JSAtom max, JSAtom x, JSAtom y,
     Point *lower, Point *upper);
+bool ngon_quickjs_clear_force(JSValueConst body, JSAtom force, JSAtom torque, JSAtom x, JSAtom y);
+bool ngon_quickjs_idle_constraint(JSValueConst body, JSAtom impulse, JSAtom x, JSAtom y, JSAtom angle);
+uint32_t ngon_quickjs_scan_body_pairs(JSValueConst pairs, JSValueConst body, JSAtom a, JSAtom b,
+    uint32_t index, uint32_t end);
 bool ngon_quickjs_read_number(JSValueConst object, JSAtom field, double *value);
 bool ngon_quickjs_write_number(JSValueConst object, JSAtom field, double value);
 bool ngon_quickjs_read_flag(JSValueConst object, JSAtom field, bool *value);

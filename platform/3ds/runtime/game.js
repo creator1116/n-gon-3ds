@@ -110,9 +110,11 @@ function drawVisibleTerrain() {
 function drawVisibleBlocks() {
     if (!ctx.rendering) return;
     ctx.beginPath();
-    for (const block of body) {
-        const { min, max } = block.bounds;
-        if (ctx.isVisible(min.x, min.y, max.x, max.y, 2)) addPolygon(ctx, block.vertices);
+    if (body.length && !ctx.packBodyPolygons(body, ctx.worldViewport(2))) {
+        for (const block of body) {
+            const { min, max } = block.bounds;
+            if (ctx.isVisible(min.x, min.y, max.x, max.y, 2)) addPolygon(ctx, block.vertices);
+        }
     }
     ctx.fillStyle = color.block;
     ctx.fill();

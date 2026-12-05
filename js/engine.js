@@ -153,8 +153,15 @@ function playerOnGroundCheck(event) {
     }
 
 
-    for (let i = 0, j = event.pairs.length; i != j; ++i) {
-        const { bodyA, bodyB } = event.pairs[i]
+    const pairs = event.pairs;
+    const count = pairs.length;
+    const findPair = typeof __findMatterBodyPair === "function" ? __findMatterBodyPair : null;
+    for (let i = 0; i < count; ++i) {
+        if (findPair) {
+            i = findPair(pairs, jumpSensor, i, count);
+            if (i === count) break;
+        }
+        const { bodyA, bodyB } = pairs[i]
         const support = bodyA === jumpSensor ? bodyB : bodyB === jumpSensor ? bodyA : null
         if (!support || (support.alive === true && !(m.immuneCycle > m.cycle))) continue
         m.standingOn = support
@@ -166,7 +173,9 @@ function playerOffGroundCheck(event) {
     //runs on collisions events
     if (!m.onGround || m.numTouching) return
     const pairs = event.pairs;
-    for (let i = 0, j = pairs.length; i != j; ++i) {
+    const count = pairs.length;
+    const first = typeof __findMatterBodyPair === "function" ? __findMatterBodyPair(pairs, jumpSensor, 0, count) : 0;
+    for (let i = first; i < count; ++i) {
         if (pairs[i].bodyA === jumpSensor || pairs[i].bodyB === jumpSensor) {
             m.onGround = false
             m.lastOnGroundCycle = m.cycle

@@ -22,6 +22,7 @@ VG_SRC := plutovg-blend plutovg-canvas plutovg-font plutovg-matrix plutovg-paint
           plutovg-rasterize plutovg-surface plutovg-ft-math plutovg-ft-raster plutovg-ft-stroker
 HOST_OBJECTS := $(BUILD)/main.o $(BUILD)/renderer.o $(BUILD)/physics.o
 OBJECTS := $(HOST_OBJECTS) $(addprefix $(BUILD)/,$(addsuffix .o,$(QJS_SRC) $(VG_SRC)))
+RENDER_OBJECTS := $(BUILD)/renderer.o $(addprefix $(BUILD)/,$(addsuffix .o,$(VG_SRC)))
 
 .PHONY: all deps smoke FORCE
 all: n-gon.3dsx
@@ -43,6 +44,7 @@ $(FONT)/Abel-Regular.ttf $(FONT)/OFL.txt:
 
 $(BUILD)/physics.o $(BUILD)/quickjs.o: CFLAGS += $(LTO)
 $(BUILD)/physics.o: CFLAGS += -fno-math-errno
+$(RENDER_OBJECTS): CFLAGS += $(LTO) -fno-math-errno
 
 $(HOST_OBJECTS): $(BUILD)/%.o: source/%.c Makefile | deps
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Wall -Wextra -c $< -o $@

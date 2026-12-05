@@ -336,13 +336,15 @@ static bool fill_solid_rect(float x, float y, float width, float height, uint32_
     const int last_x = (int)ceilf(right) - 1, last_y = (int)ceilf(bottom) - 1;
     const float first_coverage = fminf(first_x + 1, right) - left;
     const float last_coverage = right - last_x;
+    const float top_coverage = fminf(first_y + 1, bottom) - top;
+    const float bottom_coverage = bottom - last_y;
     const uint32_t rgb = rgba >> 8;
     const float alpha = (rgba & 255u) * fminf(opacity, 1);
     const int stride = plutovg_surface_get_stride(surface) / sizeof(uint32_t);
     uint32_t *pixels = (uint32_t *)plutovg_surface_get_data(surface);
     for (int row = first_y; row <= last_y; ++row) {
         uint32_t *pixel = pixels + row * stride + first_x;
-        const float coverage = fminf(row + 1, bottom) - fmaxf(row, top);
+        const float coverage = row == first_y ? top_coverage : row == last_y ? bottom_coverage : 1;
         const float row_alpha = coverage * alpha;
         solid_span(pixel, 1, rgb, (unsigned)(row_alpha * first_coverage + 0.5f));
         if (last_x > first_x) {

@@ -304,12 +304,12 @@ class CanvasContext {
         const ry = Math.abs(b) * hw + Math.abs(d) * hh + padding;
         return px + rx >= 0 && px - rx <= innerWidth && py + ry >= 0 && py - ry <= innerHeight;
     }
-    worldViewport() {
+    worldViewport(padding = 0) {
         const { a, b, c, d, e, f } = this.matrix.inverse();
         const hw = innerWidth / 2, hh = innerHeight / 2;
         const x = a * hw + c * hh + e, y = b * hw + d * hh + f;
-        const rx = Math.abs(a) * hw + Math.abs(c) * hh;
-        const ry = Math.abs(b) * hw + Math.abs(d) * hh;
+        const rx = Math.abs(a) * (hw + padding) + Math.abs(c) * (hh + padding);
+        const ry = Math.abs(b) * (hw + padding) + Math.abs(d) * (hh + padding);
         if (!Number.isFinite(x + y + rx + ry)) return null;
         return { left: x - rx, right: x + rx, top: y - ry, bottom: y + ry };
     }

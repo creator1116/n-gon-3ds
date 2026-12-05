@@ -54,7 +54,7 @@ bool ngon_quickjs_array_length(JSValueConst value, uint32_t *length)
 
 // Dense array elements remain valid while these loops perform only direct data accesses.
 // Return the prefix handled so callers can use the general property APIs from there.
-static const JSValue *dense_points(JSValueConst value, uint32_t count)
+static const JSValue *dense_values(JSValueConst value, uint32_t count)
 {
     if (!JS_IsObject(value)) return NULL;
     const JSObject *array = JS_VALUE_GET_OBJ(value);
@@ -64,7 +64,7 @@ static const JSValue *dense_points(JSValueConst value, uint32_t count)
 
 uint32_t ngon_quickjs_read_points(JSValueConst array, JSAtom x, JSAtom y, Point *points, uint32_t count)
 {
-    const JSValue *values = dense_points(array, count);
+    const JSValue *values = dense_values(array, count);
     if (!values) return 0;
     uint32_t i = 0;
     for (; i < count; ++i) {
@@ -76,7 +76,7 @@ uint32_t ngon_quickjs_read_points(JSValueConst array, JSAtom x, JSAtom y, Point 
 uint32_t ngon_quickjs_move_points(JSValueConst array, JSAtom x, JSAtom y, uint32_t count,
     Point movement, Point origin, double cosine, double sine, bool turn, Point *minimum, Point *maximum)
 {
-    const JSValue *values = dense_points(array, count);
+    const JSValue *values = dense_values(array, count);
     if (!values) return 0;
     uint32_t i = 0;
     for (; i < count; ++i) {
@@ -103,6 +103,12 @@ static JSProperty *own_data_property(JSValueConst value, JSAtom field, bool writ
     return shape && (shape->flags & mask) == flags ? property : NULL;
 }
 
+bool ngon_quickjs_array_field_length(JSValueConst object, JSAtom field, uint32_t *length)
+{
+    const JSProperty *property = own_data_property(object, field, false);
+    return property && ngon_quickjs_array_length(property->u.value, length);
+}
+
 bool ngon_quickjs_read_point_field(JSValueConst object, JSAtom field, JSAtom x, JSAtom y, double *px, double *py)
 {
     const JSProperty *property = own_data_property(object, field, false);
@@ -115,6 +121,44 @@ bool ngon_quickjs_read_bounds(JSValueConst body, JSAtom bounds, JSAtom min, JSAt
     const JSProperty *property = own_data_property(body, bounds, false);
     return property && ngon_quickjs_read_point_field(property->u.value, min, x, y, &lower->x, &lower->y) &&
         ngon_quickjs_read_point_field(property->u.value, max, x, y, &upper->x, &upper->y);
+}
+
+bool ngon_quickjs_clear_force(JSValueConst body, JSAtom force, JSAtom torque, JSAtom x, JSAtom y)
+{
+    const JSProperty *vector = own_data_property(body, force, false);
+    if (!vector) return false;
+    JSProperty *point = point_properties(vector->u.value, x, y, true);
+    JSProperty *spin = own_data_property(body, torque, true);
+    if (!point || !spin || !JS_IsNumber(spin->u.value)) return false;
+    point[0].u.value = point[1].u.value = spin->u.value = JS_MKVAL(JS_TAG_INT, 0);
+    return true;
+}
+
+bool ngon_quickjs_idle_constraint(JSValueConst body, JSAtom impulse, JSAtom x, JSAtom y, JSAtom angle)
+{
+    const JSProperty *vector = own_data_property(body, impulse, false);
+    if (!vector) return false;
+    double dx, dy, spin;
+    return ngon_quickjs_read_point(vector->u.value, x, y, &dx, &dy) && dx == 0 && dy == 0 &&
+        ngon_quickjs_read_number(vector->u.value, angle, &spin) && spin == 0;
+}
+
+uint32_t ngon_quickjs_scan_body_pairs(JSValueConst pairs, JSValueConst body, JSAtom a, JSAtom b,
+    uint32_t index, uint32_t end)
+{
+    const JSValue *values = dense_values(pairs, end);
+    if (!values || !JS_IsObject(body)) return index;
+    const void *target = JS_VALUE_GET_PTR(body);
+    for (; index < end; ++index) {
+        const JSProperty *first = own_data_property(values[index], a, false);
+        const JSProperty *second = own_data_property(values[index], b, false);
+        // Let the event handler read accessors and other custom shapes in its
+        // usual order. Only skip entries whose ordinary fields rule out a hit.
+        if (!first || !second) break;
+        if ((JS_IsObject(first->u.value) && JS_VALUE_GET_PTR(first->u.value) == target) ||
+            (JS_IsObject(second->u.value) && JS_VALUE_GET_PTR(second->u.value) == target)) break;
+    }
+    return index;
 }
 
 bool ngon_quickjs_read_number(JSValueConst object, JSAtom field, double *value)

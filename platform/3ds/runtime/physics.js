@@ -45,74 +45,52 @@ function installNativePhysics() {
     const nativeSupports = collision._findSupports;
     const nativeContains = Matter.Vertices.contains;
     const bundledFilter = Matter.Detector.canCollide;
-    const contact = [0, 0, 0, false, null, null];
-    const collideNormally = (a, b, pairs) => collision.collides(a, b, pairs);
-    function collideWithNativeContacts(a, b, pairs) {
-        const count = __matterContact(a, b, contact);
-        if (count === undefined) return bundledCollision(a, b, pairs);
-        if (!count) return null;
-        const pair = pairs && pairs.table[Matter.Pair.id(a, b)];
-        const hit = pair ? pair.collision : collision.create(a, b);
-        if (!pair) {
-            hit.collided = true;
-            hit.bodyA = contact[3] ? b : a;
-            hit.bodyB = contact[3] ? a : b;
-            hit.parentA = hit.bodyA.parent;
-            hit.parentB = hit.bodyB.parent;
-        }
-        hit.depth = contact[0];
-        hit.normal.x = contact[1];
-        hit.normal.y = contact[2];
-        hit.tangent.x = -contact[2];
-        hit.tangent.y = contact[1];
-        hit.penetration.x = contact[1] * hit.depth;
-        hit.penetration.y = contact[2] * hit.depth;
-        hit.supports[0] = contact[4];
-        if (count === 2) hit.supports[1] = contact[5];
-        hit.supports.length = count;
-        return hit;
-    }
+    const bundledBoundsOverlap = Matter.Bounds.overlaps;
 
     Matter.Detector.collisions = detector => {
         const filtered = Matter.Detector.canCollide === bundledFilter;
         const candidates = __detectMatterPairs(detector.bodies, filtered);
         if (!candidates) return originalDetector(detector);
         // The bundled detector never moves vertices while testing this list.
-        const immutable = collision.collides === bundledCollision && collision.create === bundledCreate &&
+        const immutable = filtered && collision.collides === bundledCollision && collision.create === bundledCreate &&
             Matter.Pair.id === bundledPairId && collision._overlapAxes === nativeOverlap &&
-            collision._findSupports === nativeSupports && Matter.Vertices.contains === nativeContains;
-        if (immutable) __cacheMatterPolygons(true);
-        try {
-            return resolveMatterCandidates(detector, candidates, filtered,
-                immutable ? collideWithNativeContacts : collideNormally);
-        } finally {
-            if (immutable) {
+            collision._findSupports === nativeSupports && Matter.Vertices.contains === nativeContains &&
+            Matter.Bounds.overlaps === bundledBoundsOverlap;
+        if (immutable) {
+            __cacheMatterPolygons(true);
+            try {
+                return __narrowMatterPairs(candidates, detector.pairs, bundledPairId, bundledCreate, bundledCollision, resolveParts);
+            } finally {
                 __cacheMatterPolygons(false);
-                contact[4] = contact[5] = null;
             }
         }
+        return resolveMatterCandidates(detector, candidates, filtered);
     };
 
-    function resolveMatterCandidates(detector, candidates, filtered, collide) {
+    function resolveMatterCandidates(detector, candidates, filtered) {
         const collisions = [];
         for (let i = 0; i < candidates.length; i += 2) {
             const a = candidates[i], b = candidates[i + 1];
             if (!filtered && !Matter.Detector.canCollide(a.collisionFilter, b.collisionFilter)) continue;
-            const partsA = a.parts, partsB = b.parts;
-            if (partsA.length === 1 && partsB.length === 1) {
-                const hit = collide(a, b, detector.pairs);
-                if (hit) collisions.push(hit);
-                continue;
-            }
-            for (let j = partsA.length > 1 ? 1 : 0; j < partsA.length; ++j) {
-                for (let k = partsB.length > 1 ? 1 : 0; k < partsB.length; ++k) {
-                    if (!Matter.Bounds.overlaps(partsA[j].bounds, partsB[k].bounds)) continue;
-                    const hit = collide(partsA[j], partsB[k], detector.pairs);
-                    if (hit) collisions.push(hit);
-                }
-            }
+            resolveParts(a, b, detector.pairs, collisions);
         }
         return collisions;
+    }
+
+    function resolveParts(a, b, pairs, collisions) {
+        const partsA = a.parts, partsB = b.parts;
+        if (partsA.length === 1 && partsB.length === 1) {
+            const hit = collision.collides(a, b, pairs);
+            if (hit) collisions.push(hit);
+            return;
+        }
+        for (let j = partsA.length > 1 ? 1 : 0; j < partsA.length; ++j) {
+            for (let k = partsB.length > 1 ? 1 : 0; k < partsB.length; ++k) {
+                if (!Matter.Bounds.overlaps(partsA[j].bounds, partsB[k].bounds)) continue;
+                const hit = collision.collides(partsA[j], partsB[k], pairs);
+                if (hit) collisions.push(hit);
+            }
+        }
     }
 
     const originalBodiesUpdate = Matter.Engine._bodiesUpdate;

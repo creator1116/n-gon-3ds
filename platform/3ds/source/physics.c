@@ -9,13 +9,27 @@
 enum { MAX_NATIVE_VERTICES = 96 };
 enum { POLYGON_SLOTS = 512, POLYGON_POINTS = 6144 };
 
-typedef struct { const Point *points; uint32_t length; } Polygon;
-typedef struct { JSValue array; Polygon polygon; } CachedPolygon;
+typedef struct { const Point *points; uint32_t length; unsigned cache_slot; } Polygon;
+typedef struct { double min, max; } Projection;
+typedef struct { JSValue vertices; Polygon polygon, axes; } ContactShape;
+typedef struct {
+    JSValue array;
+    Polygon polygon;
+    const Point *projected_axes;
+    Projection *projections;
+    uint32_t projected_count;
+    Point lower, upper;
+    bool bounds_ready;
+} CachedPolygon;
+typedef struct { const void *key; JSValue body; ContactShape shape; } CachedContact;
 
 static Point polygon_points[POLYGON_POINTS];
+static Projection polygon_projections[POLYGON_POINTS];
 static CachedPolygon polygons[POLYGON_SLOTS];
+static CachedContact contact_shapes[POLYGON_SLOTS];
 static uint16_t polygon_slots[POLYGON_SLOTS];
-static unsigned polygon_count, point_count;
+static uint16_t contact_slots[POLYGON_SLOTS];
+static unsigned polygon_count, point_count, projection_count, contact_count;
 static bool polygon_cache_enabled;
 
 static JSAtom x_atom, y_atom, min_atom, max_atom, length_atom, axis_atom, overlap_atom;
@@ -29,7 +43,7 @@ enum SolverField {
     COLLISION_FILTER, CATEGORY, MASK, GROUP, INDEX, BODY_A, BODY_B, POINT_A, POINT_B, ANGLE_A, ANGLE_B,
     LENGTH, STIFFNESS, DAMPING, ANGULAR_STIFFNESS, CONSTRAINT_IMPULSE, ID,
     TIME_UPDATED, DEPTH, PAIR, SUPPORTS, CONTACT_TABLE, VERTEX_BODY, NOT_HOLDABLE,
-    ACCELERATION, MOB_GRAVITY, FIELD_COUNT
+    ACCELERATION, MOB_GRAVITY, PAIR_TABLE, COLLIDED, PARENT, FIELD_COUNT
 };
 
 static JSAtom solver_atoms[FIELD_COUNT];
@@ -42,7 +56,7 @@ static const char *solver_names[FIELD_COUNT] = {
     "collisionFilter", "category", "mask", "group", "index", "bodyA", "bodyB", "pointA", "pointB", "angleA", "angleB",
     "length", "stiffness", "damping", "angularStiffness", "constraintImpulse", "id",
     "timeUpdated", "depth", "pair", "supports", "contacts", "body", "isNotHoldable",
-    "accelMag", "g",
+    "accelMag", "g", "table", "collided", "parent",
 };
 
 typedef struct {
@@ -120,13 +134,23 @@ static Point read_at(JSContext *ctx, JSValueConst array, uint32_t index)
 
 static void clear_polygon_cache(JSContext *ctx)
 {
+    for (unsigned i = 0; i < contact_count; ++i) {
+        CachedContact *contact = &contact_shapes[contact_slots[i]];
+        JS_FreeValue(ctx, contact->body);
+        contact->key = NULL;
+    }
     for (unsigned i = 0; i < polygon_count; ++i) {
         const unsigned slot = polygon_slots[i];
         JS_FreeValue(ctx, polygons[slot].array);
         polygons[slot].polygon.points = NULL;
+        polygons[slot].projected_axes = NULL;
+        polygons[slot].projected_count = 0;
+        polygons[slot].bounds_ready = false;
     }
     polygon_count = 0;
     point_count = 0;
+    projection_count = 0;
+    contact_count = 0;
 }
 
 static JSValue cache_polygons(JSContext *ctx, JSValueConst self, int argc, JSValueConst *args)
@@ -153,19 +177,22 @@ static Polygon read_polygon(JSContext *ctx, JSValueConst array, Point *scratch)
         }
     }
     uint32_t length = count_values(ctx, array);
-    if (!length || length > MAX_NATIVE_VERTICES) return (Polygon){NULL, length};
+    if (!length || length > MAX_NATIVE_VERTICES) return (Polygon){.length = length};
+    Polygon polygon = {.points = scratch, .length = length};
     Point *points = scratch;
     if (entry && length <= POLYGON_POINTS - point_count) {
         points = &polygon_points[point_count];
         point_count += length;
         polygon_slots[polygon_count++] = slot;
         entry->array = JS_DupValue(ctx, array);
-        entry->polygon = (Polygon){points, length};
+        polygon.points = points;
+        polygon.cache_slot = slot + 1;
+        entry->polygon = polygon;
     }
     for (uint32_t i = ngon_quickjs_read_points(array, x_atom, y_atom, points, length); i < length; ++i) {
         points[i] = read_at(ctx, array, i);
     }
-    return (Polygon){points, length};
+    return polygon;
 }
 
 static Point rotate(Point point, double cosine, double sine)
@@ -262,11 +289,27 @@ typedef struct { uint32_t axis; double depth; } AxisOverlap;
 
 static AxisOverlap polygon_overlap(JSContext *ctx, Polygon a, Polygon b, Polygon axes, JSValueConst axis_values)
 {
+    CachedPolygon *cached = NULL;
+    if (a.cache_slot && axes.cache_slot) {
+        CachedPolygon *entry = &polygons[a.cache_slot - 1];
+        if (!entry->projected_axes && axes.length <= POLYGON_POINTS - projection_count) {
+            entry->projected_axes = axes.points;
+            entry->projections = polygon_projections + projection_count;
+            projection_count += axes.length;
+        }
+        if (entry->projected_axes == axes.points) cached = entry;
+    }
     AxisOverlap best = {0, DBL_MAX};
     for (uint32_t i = 0; i < axes.length; ++i) {
         Point axis = axes.points ? axes.points[i] : read_at(ctx, axis_values, i);
         double a_min, a_max, b_min, b_max;
-        project(a.points, a.length, axis, &a_min, &a_max);
+        if (cached && i < cached->projected_count) {
+            a_min = cached->projections[i].min;
+            a_max = cached->projections[i].max;
+        } else {
+            project(a.points, a.length, axis, &a_min, &a_max);
+            if (cached) cached->projections[cached->projected_count++] = (Projection){a_min, a_max};
+        }
         project(b.points, b.length, axis, &b_min, &b_max);
         double ab = a_max - b_min, ba = b_max - a_min;
         double overlap = ab < ba ? ab : ba;
@@ -384,35 +427,95 @@ static JSValue find_supports(JSContext *ctx, JSValueConst self, int argc, JSValu
     return JS_NewBool(ctx, found);
 }
 
-typedef struct {
-    JSValue vertices;
-    Polygon polygon, axes;
-    Point vertex_storage[MAX_NATIVE_VERTICES], axis_storage[MAX_NATIVE_VERTICES];
-} ContactShape;
-
-static void read_contact_shape(JSContext *ctx, JSValueConst body, ContactShape *shape)
+static bool read_contact_shape(JSContext *ctx, JSValueConst body, ContactShape *shape,
+    Point *vertex_storage, Point *axis_storage)
 {
+    const void *key = JS_IsObject(body) ? JS_VALUE_GET_PTR(body) : NULL;
+    CachedContact *entry = NULL;
+    unsigned slot = 0;
+    if (polygon_cache_enabled && key) {
+        const uintptr_t address = (uintptr_t)key;
+        slot = ((address >> 4) ^ (address >> 12)) & (POLYGON_SLOTS - 1);
+        for (unsigned i = 0; i < POLYGON_SLOTS; ++i) {
+            CachedContact *candidate = &contact_shapes[slot];
+            if (!candidate->key) { entry = candidate; break; }
+            if (candidate->key == key) {
+                *shape = candidate->shape;
+                return false;
+            }
+            slot = (slot + 1) & (POLYGON_SLOTS - 1);
+        }
+    }
     shape->vertices = JS_GetProperty(ctx, body, solver_atoms[VERTICES]);
     JSValue axes = JS_GetProperty(ctx, body, solver_atoms[AXES]);
-    shape->polygon = read_polygon(ctx, shape->vertices, shape->vertex_storage);
-    shape->axes = read_polygon(ctx, axes, shape->axis_storage);
+    shape->polygon = read_polygon(ctx, shape->vertices, vertex_storage);
+    shape->axes = read_polygon(ctx, axes, axis_storage);
     JS_FreeValue(ctx, axes);
+    if (entry && shape->polygon.cache_slot && shape->axes.cache_slot) {
+        // The polygon cache retains vertices and coordinates for this pass.
+        *entry = (CachedContact){.key = key, .body = JS_DupValue(ctx, body), .shape = *shape};
+        contact_slots[contact_count++] = slot;
+    }
+    return true;
 }
 
-static JSValue contact_manifold(JSContext *ctx, JSValueConst a, JSValueConst b, ContactShape *shape_a,
-    ContactShape *shape_b, JSValueConst result)
+typedef struct {
+    double depth;
+    double id_a, id_b;
+    Point normal;
+    bool swap, numeric_ids;
+    JSValue supports[2];
+} Manifold;
+
+static const CachedPolygon *polygon_bounds(Polygon polygon)
+{
+    if (!polygon.cache_slot) return NULL;
+    CachedPolygon *entry = &polygons[polygon.cache_slot - 1];
+    if (!entry->bounds_ready) {
+        Point lower = polygon.points[0], upper = lower;
+        for (uint32_t i = 0; i < polygon.length; ++i) {
+            const Point point = polygon.points[i];
+            if (!isfinite(point.x) || !isfinite(point.y)) return NULL;
+            ngon_extend_point_bounds(point, &lower, &upper);
+        }
+        entry->lower = lower;
+        entry->upper = upper;
+        entry->bounds_ready = true;
+    }
+    return entry;
+}
+
+static bool separated(double low, double high)
+{
+    // Swept bounds admit nearby fast bodies. Reject only a clear gap in the
+    // current vertices, leaving touching edges to the regular SAT pass.
+    return low > high && low - high > (fabs(low) + fabs(high) + 1) * 1e-12;
+}
+
+static int contact_manifold(JSContext *ctx, JSValueConst a, JSValueConst b, ContactShape *shape_a,
+    ContactShape *shape_b, Manifold *result)
 {
     if (!shape_a->polygon.points || !shape_b->polygon.points ||
-        !shape_a->axes.points || !shape_b->axes.points) return JS_UNDEFINED;
+        !shape_a->axes.points || !shape_b->axes.points) return -1;
+    const CachedPolygon *bounds_a = polygon_bounds(shape_a->polygon);
+    const CachedPolygon *bounds_b = polygon_bounds(shape_b->polygon);
+    if (bounds_a && bounds_b && (separated(bounds_a->lower.x, bounds_b->upper.x) ||
+        separated(bounds_b->lower.x, bounds_a->upper.x) || separated(bounds_a->lower.y, bounds_b->upper.y) ||
+        separated(bounds_b->lower.y, bounds_a->upper.y))) return 0;
     const AxisOverlap first = polygon_overlap(ctx, shape_a->polygon, shape_b->polygon, shape_a->axes, JS_UNDEFINED);
-    if (first.depth <= 0) return JS_FALSE;
+    if (first.depth <= 0) return 0;
     const AxisOverlap second = polygon_overlap(ctx, shape_b->polygon, shape_a->polygon, shape_b->axes, JS_UNDEFINED);
-    if (second.depth <= 0) return JS_FALSE;
-    if (first.depth == DBL_MAX || second.depth == DBL_MAX) return JS_UNDEFINED;
+    if (second.depth <= 0) return 0;
+    if (first.depth == DBL_MAX || second.depth == DBL_MAX) return -1;
     const bool first_axis = first.depth < second.depth;
     Point normal = first_axis ? shape_a->axes.points[first.axis] : shape_b->axes.points[second.axis];
     Point pos_a = solver_point(ctx, a, POSITION), pos_b = solver_point(ctx, b, POSITION);
-    const bool swap = !(read_number(ctx, a, solver_atoms[ID]) < read_number(ctx, b, solver_atoms[ID]));
+    const bool numeric_a = ngon_quickjs_read_number(a, solver_atoms[ID], &result->id_a);
+    const bool numeric_b = ngon_quickjs_read_number(b, solver_atoms[ID], &result->id_b);
+    if (!numeric_a) result->id_a = read_number(ctx, a, solver_atoms[ID]);
+    if (!numeric_b) result->id_b = read_number(ctx, b, solver_atoms[ID]);
+    result->numeric_ids = numeric_a && numeric_b;
+    const bool swap = !(result->id_a < result->id_b);
     if (swap) {
         ContactShape *shape = shape_a;
         shape_a = shape_b;
@@ -426,9 +529,9 @@ static JSValue contact_manifold(JSContext *ctx, JSValueConst a, JSValueConst b, 
         normal.y = -normal.y;
     }
     uint32_t indices[2];
-    JSValue supports[2];
-    unsigned count = 0;
-    if (!support_indices(ctx, shape_b->vertices, shape_b->polygon, pos_a, normal, indices)) return JS_UNDEFINED;
+    JSValue *supports = result->supports;
+    int count = 0;
+    if (!support_indices(ctx, shape_b->vertices, shape_b->polygon, pos_a, normal, indices)) return -1;
     for (unsigned i = 0; i < 2; ++i) {
         if (polygon_contains(shape_a->polygon, shape_b->polygon.points[indices[i]])) {
             supports[count++] = JS_GetPropertyUint32(ctx, shape_b->vertices, indices[i]);
@@ -438,7 +541,7 @@ static JSValue contact_manifold(JSContext *ctx, JSValueConst a, JSValueConst b, 
         if (!support_indices(ctx, shape_a->vertices, shape_a->polygon, pos_b,
             (Point){-normal.x, -normal.y}, indices)) {
             if (count) JS_FreeValue(ctx, supports[0]);
-            return JS_UNDEFINED;
+            return -1;
         }
         for (unsigned i = 0; i < 2 && count < 2; ++i) {
             if (polygon_contains(shape_b->polygon, shape_a->polygon.points[indices[i]])) {
@@ -449,25 +552,176 @@ static JSValue contact_manifold(JSContext *ctx, JSValueConst a, JSValueConst b, 
         // search therefore takes the first vertex on body A.
         if (!count) supports[count++] = JS_GetPropertyUint32(ctx, shape_a->vertices, indices[0]);
     }
-    JS_SetPropertyUint32(ctx, result, 0, JS_NewFloat64(ctx, first_axis ? first.depth : second.depth));
-    JS_SetPropertyUint32(ctx, result, 1, JS_NewFloat64(ctx, normal.x));
-    JS_SetPropertyUint32(ctx, result, 2, JS_NewFloat64(ctx, normal.y));
-    JS_SetPropertyUint32(ctx, result, 3, JS_NewBool(ctx, swap));
-    for (unsigned i = 0; i < count; ++i) JS_SetPropertyUint32(ctx, result, 4 + i, supports[i]);
-    return JS_NewInt32(ctx, count);
+    result->depth = first_axis ? first.depth : second.depth;
+    result->normal = normal;
+    result->swap = swap;
+    return count;
+}
+
+static int read_manifold(JSContext *ctx, JSValueConst a, JSValueConst b, Manifold *result)
+{
+    ContactShape shape_a, shape_b;
+    Point vertices_a[MAX_NATIVE_VERTICES], axes_a[MAX_NATIVE_VERTICES];
+    Point vertices_b[MAX_NATIVE_VERTICES], axes_b[MAX_NATIVE_VERTICES];
+    const bool owns_a = read_contact_shape(ctx, a, &shape_a, vertices_a, axes_a);
+    const bool owns_b = read_contact_shape(ctx, b, &shape_b, vertices_b, axes_b);
+    int count = contact_manifold(ctx, a, b, &shape_a, &shape_b, result);
+    if (owns_a) JS_FreeValue(ctx, shape_a.vertices);
+    if (owns_b) JS_FreeValue(ctx, shape_b.vertices);
+    return count;
 }
 
 static JSValue collision_contact(JSContext *ctx, JSValueConst self, int argc, JSValueConst *args)
 {
     (void)self;
     if (argc < 3) return JS_UNDEFINED;
-    ContactShape a, b;
-    read_contact_shape(ctx, args[0], &a);
-    read_contact_shape(ctx, args[1], &b);
-    JSValue result = contact_manifold(ctx, args[0], args[1], &a, &b, args[2]);
-    JS_FreeValue(ctx, a.vertices);
-    JS_FreeValue(ctx, b.vertices);
-    return result;
+    Manifold hit;
+    const int count = read_manifold(ctx, args[0], args[1], &hit);
+    if (count < 0) return JS_UNDEFINED;
+    if (!count) return JS_FALSE;
+    JS_SetPropertyUint32(ctx, args[2], 0, JS_NewFloat64(ctx, hit.depth));
+    JS_SetPropertyUint32(ctx, args[2], 1, JS_NewFloat64(ctx, hit.normal.x));
+    JS_SetPropertyUint32(ctx, args[2], 2, JS_NewFloat64(ctx, hit.normal.y));
+    JS_SetPropertyUint32(ctx, args[2], 3, JS_NewBool(ctx, hit.swap));
+    for (int i = 0; i < count; ++i) JS_SetPropertyUint32(ctx, args[2], 4 + i, hit.supports[i]);
+    return JS_NewInt32(ctx, count);
+}
+
+static char *format_body_id(char *end, uint32_t id)
+{
+    do {
+        *--end = '0' + id % 10;
+        id /= 10;
+    } while (id);
+    return end;
+}
+
+static JSValue find_pair(JSContext *ctx, JSValueConst table, JSValueConst id_function, JSValueConst *bodies,
+    const Manifold *contact)
+{
+    if (!JS_IsObject(table)) return JS_UNDEFINED;
+    JSAtom key;
+    const double low = contact->swap ? contact->id_b : contact->id_a;
+    const double high = contact->swap ? contact->id_a : contact->id_b;
+    if (contact->numeric_ids && low >= 0 && high <= UINT32_MAX && low == (uint32_t)low && high == (uint32_t)high) {
+        char name[23];
+        char *end = name + sizeof(name) - 1;
+        *end = '\0';
+        end = format_body_id(end, (uint32_t)high);
+        *--end = 'B';
+        end = format_body_id(end, (uint32_t)low);
+        *--end = 'A';
+        key = JS_NewAtom(ctx, end);
+    } else {
+        JSValue id = JS_Call(ctx, id_function, JS_UNDEFINED, 2, bodies);
+        if (JS_IsException(id)) return id;
+        key = JS_ValueToAtom(ctx, id);
+        JS_FreeValue(ctx, id);
+    }
+    if (key == JS_ATOM_NULL) return JS_EXCEPTION;
+    JSValue pair = JS_GetProperty(ctx, table, key);
+    JS_FreeAtom(ctx, key);
+    return pair;
+}
+
+static void set_collision_point(JSContext *ctx, JSValueConst hit, enum SolverField field, Point point)
+{
+    JSValue vector = JS_GetProperty(ctx, hit, solver_atoms[field]);
+    write_point(ctx, vector, point);
+    JS_FreeValue(ctx, vector);
+}
+
+static JSValue apply_manifold(JSContext *ctx, JSValueConst table, JSValueConst *functions, JSValueConst *bodies,
+    Manifold *contact, int count)
+{
+    JSValue pair = find_pair(ctx, table, functions[0], bodies, contact);
+    JSValue hit = pair;
+    if (!JS_IsException(pair)) {
+        hit = JS_IsObject(pair) ? JS_GetProperty(ctx, pair, solver_atoms[COLLISION])
+            : JS_Call(ctx, functions[1], JS_UNDEFINED, 2, bodies);
+        if (!JS_IsException(hit) && !JS_IsObject(pair)) {
+            JSValueConst a = bodies[contact->swap], b = bodies[!contact->swap];
+            JS_SetProperty(ctx, hit, solver_atoms[COLLIDED], JS_TRUE);
+            JS_SetProperty(ctx, hit, solver_atoms[BODY_A], JS_DupValue(ctx, a));
+            JS_SetProperty(ctx, hit, solver_atoms[BODY_B], JS_DupValue(ctx, b));
+            JS_SetProperty(ctx, hit, solver_atoms[PARENT_A], JS_GetProperty(ctx, a, solver_atoms[PARENT]));
+            JS_SetProperty(ctx, hit, solver_atoms[PARENT_B], JS_GetProperty(ctx, b, solver_atoms[PARENT]));
+        }
+        JS_FreeValue(ctx, pair);
+    }
+    if (JS_IsException(hit)) {
+        for (int i = 0; i < count; ++i) JS_FreeValue(ctx, contact->supports[i]);
+        return hit;
+    }
+    const Point normal = contact->normal;
+    JS_SetProperty(ctx, hit, solver_atoms[DEPTH], JS_NewFloat64(ctx, contact->depth));
+    set_collision_point(ctx, hit, NORMAL, normal);
+    set_collision_point(ctx, hit, TANGENT, (Point){-normal.y, normal.x});
+    set_collision_point(ctx, hit, PENETRATION, (Point){normal.x * contact->depth, normal.y * contact->depth});
+    JSValue supports = JS_GetProperty(ctx, hit, solver_atoms[SUPPORTS]);
+    for (int i = 0; i < count; ++i) JS_SetPropertyUint32(ctx, supports, i, contact->supports[i]);
+    JS_SetProperty(ctx, supports, length_atom, JS_NewInt32(ctx, count));
+    JS_FreeValue(ctx, supports);
+    return hit;
+}
+
+static uint32_t part_count(JSContext *ctx, JSValueConst body)
+{
+    uint32_t count;
+    if (ngon_quickjs_array_field_length(body, solver_atoms[PARTS], &count)) return count;
+    JSValue parts = JS_GetProperty(ctx, body, solver_atoms[PARTS]);
+    count = count_values(ctx, parts);
+    JS_FreeValue(ctx, parts);
+    return count;
+}
+
+static JSValue narrow_pairs(JSContext *ctx, JSValueConst self, int argc, JSValueConst *args)
+{
+    (void)self;
+    if (argc < 6) return JS_ThrowTypeError(ctx, "missing Matter.js pair parameters");
+    const uint32_t count = count_values(ctx, args[0]);
+    JSValue table = JS_IsObject(args[1]) ? JS_GetProperty(ctx, args[1], solver_atoms[PAIR_TABLE]) : JS_UNDEFINED;
+    if (JS_IsException(table)) return table;
+    JSValue hits = JS_NewArray(ctx);
+    if (JS_IsException(hits)) { JS_FreeValue(ctx, table); return hits; }
+    uint32_t written = 0;
+    for (uint32_t i = 0; i + 1 < count; i += 2) {
+        JSValue values[] = {JS_GetPropertyUint32(ctx, args[0], i), JS_GetPropertyUint32(ctx, args[0], i + 1), args[1], hits};
+        bool ok = true;
+        if (part_count(ctx, values[0]) == 1 && part_count(ctx, values[1]) == 1) {
+            Manifold contact;
+            const int supports = read_manifold(ctx, values[0], values[1], &contact);
+            JSValue hit = supports < 0 ? JS_Call(ctx, args[4], JS_UNDEFINED, 3, values) : supports > 0 ?
+                apply_manifold(ctx, table, args + 2, values, &contact, supports) : JS_NULL;
+            if (JS_IsException(hit)) ok = false;
+            else if (JS_IsObject(hit)) ok = JS_SetPropertyUint32(ctx, hits, written++, hit) >= 0;
+            else JS_FreeValue(ctx, hit);
+        } else {
+            JSValue resolved = JS_Call(ctx, args[5], JS_UNDEFINED, 4, values);
+            ok = !JS_IsException(resolved);
+            JS_FreeValue(ctx, resolved);
+            written = count_values(ctx, hits);
+        }
+        JS_FreeValue(ctx, values[0]);
+        JS_FreeValue(ctx, values[1]);
+        if (!ok) {
+            JS_FreeValue(ctx, hits);
+            hits = JS_EXCEPTION;
+            break;
+        }
+    }
+    JS_FreeValue(ctx, table);
+    return hits;
+}
+
+static JSValue find_body_pair(JSContext *ctx, JSValueConst self, int argc, JSValueConst *args)
+{
+    (void)self;
+    if (argc < 4) return JS_ThrowTypeError(ctx, "missing collision event parameters");
+    uint32_t index, end;
+    if (JS_ToUint32(ctx, &index, args[2]) < 0 || JS_ToUint32(ctx, &end, args[3]) < 0) return JS_EXCEPTION;
+    index = ngon_quickjs_scan_body_pairs(args[0], args[1], solver_atoms[BODY_A], solver_atoms[BODY_B], index, end);
+    return JS_NewUint32(ctx, index);
 }
 
 static bool pair_materials(JSContext *ctx, JSValueConst a, JSValueConst b, double values[5])
@@ -661,10 +915,12 @@ static JSValue clear_forces(JSContext *ctx, JSValueConst self, int argc, JSValue
     const uint32_t count = count_values(ctx, args[0]);
     for (uint32_t i = 0; i < count; ++i) {
         JSValue body = JS_GetPropertyUint32(ctx, args[0], i);
-        JSValue force = JS_GetProperty(ctx, body, solver_atoms[FORCE]);
-        write_point(ctx, force, (Point){0, 0});
-        write_number(ctx, body, TORQUE, 0);
-        JS_FreeValue(ctx, force);
+        if (!ngon_quickjs_clear_force(body, solver_atoms[FORCE], solver_atoms[TORQUE], x_atom, y_atom)) {
+            JSValue force = JS_GetProperty(ctx, body, solver_atoms[FORCE]);
+            write_point(ctx, force, (Point){0, 0});
+            write_number(ctx, body, TORQUE, 0);
+            JS_FreeValue(ctx, force);
+        }
         JS_FreeValue(ctx, body);
     }
     return JS_UNDEFINED;
@@ -947,21 +1203,25 @@ static JSValue pack_body_polygons(JSContext *ctx, JSValueConst self, int argc, J
     for (uint32_t i = 0; i < count; ++i) {
         JSValue body = JS_GetPropertyUint32(ctx, args[0], i);
         if (clip) {
-            JSValue bounds = JS_GetProperty(ctx, body, solver_atoms[BOUNDS]);
-            if (JS_IsObject(bounds)) {
-                JSValue min = JS_GetProperty(ctx, bounds, min_atom);
-                JSValue max = JS_GetProperty(ctx, bounds, max_atom);
-                bool outside = read_number(ctx, max, x_atom) < low.x || read_number(ctx, min, x_atom) > high.x ||
-                    read_number(ctx, max, y_atom) < low.y || read_number(ctx, min, y_atom) > high.y;
-                JS_FreeValue(ctx, min);
-                JS_FreeValue(ctx, max);
-                JS_FreeValue(ctx, bounds);
-                if (outside) {
-                    JS_FreeValue(ctx, body);
-                    continue;
-                }
+            Point lower, upper;
+            bool outside = false;
+            if (ngon_quickjs_read_bounds(body, solver_atoms[BOUNDS], min_atom, max_atom, x_atom, y_atom, &lower, &upper)) {
+                outside = upper.x < low.x || lower.x > high.x || upper.y < low.y || lower.y > high.y;
             } else {
+                JSValue bounds = JS_GetProperty(ctx, body, solver_atoms[BOUNDS]);
+                if (JS_IsObject(bounds)) {
+                    JSValue min = JS_GetProperty(ctx, bounds, min_atom);
+                    JSValue max = JS_GetProperty(ctx, bounds, max_atom);
+                    outside = read_number(ctx, max, x_atom) < low.x || read_number(ctx, min, x_atom) > high.x ||
+                        read_number(ctx, max, y_atom) < low.y || read_number(ctx, min, y_atom) > high.y;
+                    JS_FreeValue(ctx, min);
+                    JS_FreeValue(ctx, max);
+                }
                 JS_FreeValue(ctx, bounds);
+            }
+            if (outside) {
+                JS_FreeValue(ctx, body);
+                continue;
             }
         }
         JSValue vertices = JS_GetProperty(ctx, body, solver_atoms[VERTICES]);
@@ -1614,7 +1874,8 @@ static JSValue warm_constraints(JSContext *ctx, JSValueConst self, int argc, JSV
     const double warming = finish ? number(ctx, args[1]) : 0;
     for (uint32_t i = 0; i < count; ++i) {
         JSValue body = JS_GetPropertyUint32(ctx, args[0], i);
-        if (!solver_flag(ctx, body, STATIC)) {
+        if (!solver_flag(ctx, body, STATIC) &&
+            !ngon_quickjs_idle_constraint(body, solver_atoms[CONSTRAINT_IMPULSE], x_atom, y_atom, solver_atoms[ANGLE])) {
             JSValue impulse = JS_GetProperty(ctx, body, solver_atoms[CONSTRAINT_IMPULSE]);
             Point movement = read_point(ctx, impulse);
             double spin = read_number(ctx, impulse, solver_atoms[ANGLE]);
@@ -1654,6 +1915,13 @@ static JSValue finish_positions(JSContext *ctx, JSValueConst self, int argc, JSV
     const double warming = number(ctx, args[1]);
     for (uint32_t i = 0; i < count; ++i) {
         JSValue body = JS_GetPropertyUint32(ctx, args[0], i);
+        Point movement;
+        if (ngon_quickjs_read_point_field(body, solver_atoms[POSITION_IMPULSE], x_atom, y_atom, &movement.x, &movement.y) &&
+            movement.x == 0 && movement.y == 0) {
+            write_number(ctx, body, TOTAL_CONTACTS, 0);
+            JS_FreeValue(ctx, body);
+            continue;
+        }
         JSValue impulse = JS_GetProperty(ctx, body, solver_atoms[POSITION_IMPULSE]);
         Point delta = read_point(ctx, impulse);
         write_number(ctx, body, TOTAL_CONTACTS, 0);
@@ -1703,6 +1971,8 @@ void physics_install(JSContext *ctx, JSValueConst global)
     JS_SetPropertyStr(ctx, global, "__containsMatterPoint", JS_NewCFunction(ctx, contains_point, "__containsMatterPoint", 2));
     JS_SetPropertyStr(ctx, global, "__findMatterSupports", JS_NewCFunction(ctx, find_supports, "__findMatterSupports", 5));
     JS_SetPropertyStr(ctx, global, "__matterContact", JS_NewCFunction(ctx, collision_contact, "__matterContact", 3));
+    JS_SetPropertyStr(ctx, global, "__narrowMatterPairs", JS_NewCFunction(ctx, narrow_pairs, "__narrowMatterPairs", 6));
+    JS_SetPropertyStr(ctx, global, "__findMatterBodyPair", JS_NewCFunction(ctx, find_body_pair, "__findMatterBodyPair", 4));
     JS_SetPropertyStr(ctx, global, "__updateMatterPair", JS_NewCFunction(ctx, update_pair, "__updateMatterPair", 4));
     JS_SetPropertyStr(ctx, global, "__cacheMatterPolygons", JS_NewCFunction(ctx, cache_polygons, "__cacheMatterPolygons", 1));
     JS_SetPropertyStr(ctx, global, "__solveMatterVelocity", JS_NewCFunction(ctx, solve_velocity, "__solveMatterVelocity", 7));

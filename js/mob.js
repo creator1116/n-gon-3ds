@@ -724,12 +724,12 @@ const mobs = {
                 }
             },
             isLookingAtPlayer(threshold) {
-                const diff = Vector.normalise(Vector.sub(player.position, this.position));
-                //make a vector for the mob's direction of length 1
-                const dir = { x: Math.cos(this.angle), y: Math.sin(this.angle) };
-                //the dot product of diff and dir will return how much over lap between the vectors
-                const dot = Vector.dot(dir, diff);
-                return dot > threshold
+                const dx = player.position.x - this.position.x;
+                const dy = player.position.y - this.position.y;
+                const magnitude = Math.sqrt(dx * dx + dy * dy);
+                const x = magnitude === 0 ? 0 : dx / magnitude;
+                const y = magnitude === 0 ? 0 : dy / magnitude;
+                return Math.cos(this.angle) * x + Math.sin(this.angle) * y > threshold;
             },
             lookRange: 0.2 + Math.random() * 0.2,
             lookTorque: 0.0000004 * (Math.random() > 0.5 ? -1 : 1),
@@ -748,11 +748,15 @@ const mobs = {
             drawLookCone() {
                 const isInvestigating = this.idleInvestigate(true);
                 if (!isInvestigating) this.torque = this.lookTorque * this.inertia;
-                const range = Math.PI * this.lookRange;
                 ctx.beginPath();
-                ctx.arc(this.position.x, this.position.y, this.radius * 2.5, this.angle - range, this.angle + range);
-                ctx.arc(this.position.x, this.position.y, this.radius * 1.4, this.angle + range, this.angle - range, true);
                 ctx.fillStyle = isInvestigating ? "rgba(0,0,0,0.12)" : "rgba(0,0,0,0.07)";
+                if (ctx.rendering === false) return;
+                const { x, y } = this.position;
+                const outer = this.radius * 2.5;
+                if (ctx.isVisible && !ctx.isVisible(x - outer, y - outer, x + outer, y + outer)) return;
+                const range = Math.PI * this.lookRange;
+                ctx.arc(x, y, outer, this.angle - range, this.angle + range);
+                ctx.arc(x, y, this.radius * 1.4, this.angle + range, this.angle - range, true);
                 ctx.fill();
             },
             coneVision(isBlockedByBody = false) { //asleep: look every seePlayerFreq cycles, or every 10 while glancing at something, awake: forget the player on seePlayerFreq cycles
