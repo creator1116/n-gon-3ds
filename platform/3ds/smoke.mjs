@@ -185,6 +185,39 @@ async function settle(frames = 24) {
 }
 
 if (!tutorial) {
+    const ranges = evaluate(`(() => {
+        const field = m.fieldMode;
+        const transX = m.transX, transY = m.transY;
+        m.fieldMode = 9;
+        m.transX = canvas.width2 - m.pos.x;
+        m.transY = canvas.height2 - m.pos.y;
+        const target = (held, pressed, stick) => {
+            updateInput(held, pressed, 0, 0, stick, 0, -1);
+            return simulation.mouse.x - canvas.width2;
+        };
+        try {
+            const near = target(0, 0, 30);
+            const far = target(0, 0, 90);
+            const extended = target(buttons.x, buttons.x, 45);
+            const latched = target(0, 0, 80);
+            const retracted = target(buttons.y, buttons.y, 80);
+            const reset = target(buttons.x | buttons.y, buttons.x, 80);
+            return { near, far, extended, latched, retracted, reset };
+        } finally {
+            m.fieldMode = field;
+            m.transX = transX;
+            m.transY = transY;
+            analogWormholeAim = defaultAimRange;
+            manualWormholeAim = undefined;
+            input.reset();
+        }
+    })()`);
+    assert.ok(ranges.far > ranges.near + 50);
+    assert.equal(ranges.extended, ranges.latched);
+    assert.equal(ranges.extended - ranges.retracted, 12);
+    assert.ok(ranges.reset > ranges.extended);
+    console.log("Wormhole aim varies with C Stick pressure and supports latched X and Y distance adjustments.");
+
     const initial = evaluate("simulation.difficultyOptions.isHalfDamage");
     evaluate(`(() => {
         const pickup = powerUp.find(item => item.name === "difficulty");

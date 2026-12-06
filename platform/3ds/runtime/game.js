@@ -4,6 +4,11 @@ const buttons = {
 };
 let aimX = 1;
 let aimY = 0;
+const defaultAimRange = 64;
+const minWormholeAim = 12;
+const maxWormholeAim = 180;
+let analogWormholeAim = defaultAimRange;
+let manualWormholeAim;
 let lastHud = "";
 let nextSave = 0;
 let menuStarted = false;
@@ -183,17 +188,38 @@ function updateInput(held, pressed, moveX, moveY, stickX, stickY, touchY) {
     if (hit("r")) simulation.nextGun();
     if (hit("l")) simulation.previousGun();
 
+    const wormhole = m.fieldMode === 9;
+    const deadZone = 12;
     const stickLength = Math.hypot(stickX, stickY);
-    if (stickLength > 12) {
+    if (stickLength > deadZone) {
         aimX = stickX / stickLength;
         aimY = -stickY / stickLength;
-    } else if (input.left !== input.right && !input.fire && !input.field) {
+        if (wormhole) {
+            const pressure = Math.min(1, (stickLength - deadZone) / (100 - deadZone));
+            analogWormholeAim = minWormholeAim + pressure * (maxWormholeAim - minWormholeAim);
+        }
+    } else if (input.left !== input.right && !input.fire && !input.field && !(wormhole && m.hole.isReady)) {
         aimX = input.left ? -1 : 1;
         aimY = 0;
     }
     const viewScale = simulation.zoom / simulation.edgeZoomOutSmooth;
-    simulation.mouse.x = canvas.width2 + (m.pos.x + m.transX - canvas.width2) * viewScale + aimX * 64;
-    simulation.mouse.y = canvas.height2 + (m.pos.y + m.transY - canvas.height2) * viewScale + aimY * 64;
+    const playerX = canvas.width2 + (m.pos.x + m.transX - canvas.width2) * viewScale;
+    const playerY = canvas.height2 + (m.pos.y + m.transY - canvas.height2) * viewScale;
+    let range = defaultAimRange;
+    if (wormhole) {
+        if (down("x") && down("y")) {
+            manualWormholeAim = undefined;
+        } else if (hit("x") || hit("y")) {
+            const next = (manualWormholeAim ?? analogWormholeAim) + (hit("x") ? 12 : -12);
+            manualWormholeAim = Math.max(minWormholeAim, Math.min(maxWormholeAim, next));
+        }
+        const margin = 6;
+        const horizontal = aimX === 0 ? Infinity : ((aimX > 0 ? canvas.width - margin : margin) - playerX) / aimX;
+        const vertical = aimY === 0 ? Infinity : ((aimY > 0 ? canvas.height - margin : margin) - playerY) / aimY;
+        range = Math.max(2, Math.min(manualWormholeAim ?? analogWormholeAim, horizontal, vertical));
+    }
+    simulation.mouse.x = playerX + aimX * range;
+    simulation.mouse.y = playerY + aimY * range;
 }
 
 function hudText() {
@@ -208,6 +234,7 @@ function hudText() {
     return [stage, `Health ${health}%   Energy ${energy}%`, gun ? gunLabel(gun) : "",
         wrapHud(`Field: ${m.fieldUpgrades[m.fieldMode]?.name || ""}   Research: ${powerUps.research.count}`)[0],
         timingLabel, "", ...log,
+        ...(m.fieldMode === 9 ? ["X / Y   Longer / shorter wormhole"] : []),
         ...(simulation.isTraining ? ["START   Pause"] : ["A / B   Jump / crouch   ZR / ZL   Fire / field", "L / R   Change weapon   START   Pause"]),
         exitHint].join("\n");
 }

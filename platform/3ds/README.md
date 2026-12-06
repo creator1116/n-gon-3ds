@@ -8,7 +8,8 @@ Copy `n-gon.3dsx` to `/3ds/n-gon/n-gon.3dsx` on the SD card and open it from the
 | --- | --- |
 | A, X, Y on the title screen | New run, tutorial, continue |
 | Circle Pad or D-Pad | Move |
-| C Stick | Aim |
+| C Stick | Aim. Pressure also sets the Wormhole distance |
+| X / Y with Wormhole | Increase / decrease its distance. Hold both to return to C Stick pressure |
 | A / B | Jump / crouch |
 | ZR / ZL | Fire / field |
 | L / R | Previous / next weapon |
