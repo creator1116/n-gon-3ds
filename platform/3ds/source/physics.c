@@ -755,7 +755,7 @@ static JSValue apply_manifold(JSContext *ctx, JSValueConst table, JSValueConst *
     set_collision_point(ctx, hit, PENETRATION, (Point){normal.x * contact->depth, normal.y * contact->depth});
     JSValue supports = ngon_quickjs_get_field(ctx, hit, solver_atoms[SUPPORTS]);
     for (int i = 0; i < count; ++i) ngon_quickjs_set_array_item(ctx, supports, i, contact->supports[i]);
-    JS_SetProperty(ctx, supports, length_atom, JS_NewInt32(ctx, count));
+    ngon_quickjs_set_array_length(ctx, supports, count);
     JS_FreeValue(ctx, supports);
     return hit;
 }
@@ -907,7 +907,7 @@ static JSValue update_pair_contact(JSContext *ctx, JSValueConst *args, PairMater
                     break;
                 }
             }
-            if (!JS_IsException(result)) JS_SetProperty(ctx, active, length_atom, JS_NewUint32(ctx, count));
+            if (!JS_IsException(result)) ngon_quickjs_set_array_length(ctx, active, count);
             JS_FreeValue(ctx, table);
             JS_FreeValue(ctx, active);
         }
@@ -955,9 +955,9 @@ static bool update_pairs(JSContext *ctx, JSValueConst *args, JSValueConst table,
 {
     uint32_t list_count = count_values(ctx, list);
     const uint32_t collision_count = count_values(ctx, args[1]);
-    if (JS_SetProperty(ctx, started, length_atom, JS_NewInt32(ctx, 0)) < 0 ||
-        JS_SetProperty(ctx, active, length_atom, JS_NewInt32(ctx, 0)) < 0 ||
-        JS_SetProperty(ctx, ended, length_atom, JS_NewInt32(ctx, 0)) < 0) return false;
+    if (ngon_quickjs_set_array_length(ctx, started, 0) < 0 ||
+        ngon_quickjs_set_array_length(ctx, active, 0) < 0 ||
+        ngon_quickjs_set_array_length(ctx, ended, 0) < 0) return false;
     for (uint32_t i = 0; i < list_count; ++i) {
         JSValue pair = ngon_quickjs_get_array_item(ctx, list, i);
         const int result = ngon_quickjs_set_field(ctx, pair, solver_atoms[CONFIRMED], JS_FALSE);
@@ -1009,7 +1009,7 @@ static bool update_pairs(JSContext *ctx, JSValueConst *args, JSValueConst table,
         if (pair_ended(ctx, pair)) {
             JSValue contacts = ngon_quickjs_get_field(ctx, pair, solver_atoms[CONTACTS]);
             ok = ngon_quickjs_set_field(ctx, pair, solver_atoms[ACTIVE], JS_FALSE) >= 0 &&
-                JS_SetProperty(ctx, contacts, length_atom, JS_NewInt32(ctx, 0)) >= 0;
+                ngon_quickjs_set_array_length(ctx, contacts, 0) >= 0;
             JS_FreeValue(ctx, contacts);
             if (ok) ok = ngon_quickjs_set_array_item(ctx, ended, end_count++, JS_DupValue(ctx, pair)) >= 0;
             if (ok) {
@@ -1024,7 +1024,7 @@ static bool update_pairs(JSContext *ctx, JSValueConst *args, JSValueConst table,
         JS_FreeValue(ctx, pair);
         if (!ok) return false;
     }
-    return kept == list_count || JS_SetProperty(ctx, list, length_atom, JS_NewUint32(ctx, kept)) >= 0;
+    return kept == list_count || ngon_quickjs_set_array_length(ctx, list, kept) >= 0;
 }
 
 static JSValue update_pair_list(JSContext *ctx, JSValueConst self, int argc, JSValueConst *args)

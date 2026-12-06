@@ -11,7 +11,9 @@ static plutovg_font_face_t *font;
 static plutovg_surface_t *hud_surface;
 static plutovg_canvas_t *hud_canvas;
 static bool top_dirty;
-static bool hud_dirty;
+static bool hud_cached;
+static int hud_dirty_top, hud_dirty_bottom;
+static uint16_t *hud_last_framebuffer;
 static bool unscoped_clip;
 static unsigned save_depth;
 static JSClassID path_class;
@@ -36,6 +38,10 @@ static void select_raster(unsigned index)
 
 bool renderer_init(const char *font_path)
 {
+    hud_cached = false;
+    hud_dirty_top = GAME_HEIGHT;
+    hud_dirty_bottom = 0;
+    hud_last_framebuffer = NULL;
     // Both LCDs store columns from bottom to top, so the surfaces are rotated.
     for (unsigned i = 0; i < RASTER_COUNT; ++i) {
         const int scale = raster_numerators[i];
@@ -73,10 +79,14 @@ static uint16_t rgb565(uint32_t rgba)
     return ((rgba >> 8) & 0xf800u) | ((rgba >> 5) & 0x07e0u) | ((rgba >> 3) & 0x001fu);
 }
 
+static void convert_rgb565(const uint32_t *pixels, uint16_t *framebuffer, size_t pixel_count)
+{
+    for (size_t i = 0; i < pixel_count; ++i) framebuffer[i] = rgb565(pixels[i]);
+}
+
 static void copy_rgb565(plutovg_surface_t *source, uint16_t *framebuffer, size_t pixel_count)
 {
-    const uint32_t *pixels = (const uint32_t *)plutovg_surface_get_data(source);
-    for (size_t i = 0; i < pixel_count; ++i) framebuffer[i] = rgb565(pixels[i]);
+    convert_rgb565((const uint32_t *)plutovg_surface_get_data(source), framebuffer, pixel_count);
 }
 
 bool renderer_copy_to_screen(uint16_t *framebuffer)
@@ -136,33 +146,124 @@ bool renderer_copy_to_screen(uint16_t *framebuffer)
     return true;
 }
 
+enum { HUD_ROWS = 14, HUD_LINE_BYTES = 192 };
+typedef struct {
+    const char *text;
+    size_t length;
+    int top, bottom;
+} HudLine;
+
+static HudLine previous_hud[HUD_ROWS];
+static char previous_hud_text[HUD_ROWS][HUD_LINE_BYTES];
+
+static float hud_baseline(unsigned row)
+{
+    return 20 + row * 16;
+}
+
+static void measure_hud_line(HudLine *line, unsigned row)
+{
+    line->top = GAME_HEIGHT;
+    line->bottom = 0;
+    if (!line->length) return;
+    const float y = hud_baseline(row);
+    const bool highlight = line->text[0] == '>';
+    plutovg_rect_t bounds;
+    plutovg_canvas_set_font(hud_canvas, font, row == 0 ? 18 : 14);
+    plutovg_canvas_text_extents(hud_canvas, line->text, line->length, PLUTOVG_TEXT_ENCODING_UTF8, &bounds);
+    float top = y + bounds.y - 1;
+    float bottom = y + bounds.y + bounds.h + 1;
+    if (highlight) {
+        top = fminf(top, y - 13);
+        bottom = fmaxf(bottom, y + 3);
+    }
+    line->top = (int)fmaxf(0, floorf(top));
+    line->bottom = (int)fminf(GAME_HEIGHT, ceilf(bottom));
+}
+
 void renderer_set_hud(const char *text)
 {
     const plutovg_color_t background = {0.06f, 0.08f, 0.11f, 1};
-    plutovg_surface_clear(hud_surface, &background);
-    for (int row = 0; *text && row < 14; ++row) {
+    HudLine lines[HUD_ROWS];
+    int top = hud_cached ? GAME_HEIGHT : 0;
+    int bottom = hud_cached ? 0 : GAME_HEIGHT;
+    bool cacheable = true;
+    for (unsigned row = 0; row < HUD_ROWS; ++row) {
         const char *end = strchr(text, '\n');
         if (!end) end = text + strlen(text);
-        float y = 20 + row * 16;
-        bool highlight = text[0] == '>';
-        if (highlight) {
+        HudLine *line = &lines[row];
+        const HudLine *previous = &previous_hud[row];
+        const size_t length = end - text;
+        *line = (HudLine){.text = text, .length = length};
+        if (length >= HUD_LINE_BYTES) cacheable = false;
+        if (hud_cached && length == previous->length && memcmp(text, previous->text, length) == 0) {
+            line->top = previous->top;
+            line->bottom = previous->bottom;
+        } else {
+            measure_hud_line(line, row);
+            if (line->top < top) top = line->top;
+            if (line->bottom > bottom) bottom = line->bottom;
+            if (hud_cached && previous->top < top) top = previous->top;
+            if (hud_cached && previous->bottom > bottom) bottom = previous->bottom;
+        }
+        text = *end ? end + 1 : end;
+    }
+    if (top >= bottom) return;
+    const bool partial = top != 0 || bottom != GAME_HEIGHT;
+    if (partial) {
+        // Redraw the intersecting lines in their original order. Keep a clip
+        // because glyphs and selected-row highlights can cross line boundaries.
+        plutovg_canvas_save(hud_canvas);
+        plutovg_canvas_clip_rect(hud_canvas, 0, top, HUD_WIDTH, bottom - top);
+        plutovg_canvas_set_operator(hud_canvas, PLUTOVG_OPERATOR_SRC);
+        plutovg_canvas_set_color(hud_canvas, &background);
+        plutovg_canvas_fill_rect(hud_canvas, 0, top, HUD_WIDTH, bottom - top);
+        plutovg_canvas_set_operator(hud_canvas, PLUTOVG_OPERATOR_SRC_OVER);
+    } else plutovg_surface_clear(hud_surface, &background);
+
+    for (unsigned row = 0; row < HUD_ROWS; ++row) {
+        const HudLine *line = &lines[row];
+        if (!line->length || line->top >= bottom || line->bottom <= top) continue;
+        const float y = hud_baseline(row);
+        if (line->text[0] == '>') {
             plutovg_canvas_set_rgb(hud_canvas, 0.16f, 0.25f, 0.32f);
             plutovg_canvas_fill_rect(hud_canvas, 8, y - 13, 304, 16);
         }
         plutovg_canvas_set_font(hud_canvas, font, row == 0 ? 18 : 14);
         plutovg_canvas_set_rgb(hud_canvas, 0.92f, 0.95f, 0.97f);
-        if (end > text) plutovg_canvas_fill_text(hud_canvas, text, end - text,
-            PLUTOVG_TEXT_ENCODING_UTF8, 13, y);
-        text = *end ? end + 1 : end;
+        plutovg_canvas_fill_text(hud_canvas, line->text, line->length, PLUTOVG_TEXT_ENCODING_UTF8, 13, y);
     }
-    hud_dirty = true;
+    if (partial) plutovg_canvas_restore(hud_canvas);
+    hud_cached = cacheable;
+    if (hud_cached) {
+        for (unsigned row = 0; row < HUD_ROWS; ++row) {
+            previous_hud[row] = lines[row];
+            memcpy(previous_hud_text[row], lines[row].text, lines[row].length);
+            previous_hud[row].text = previous_hud_text[row];
+        }
+    }
+    if (top < hud_dirty_top) hud_dirty_top = top;
+    if (bottom > hud_dirty_bottom) hud_dirty_bottom = bottom;
 }
 
 bool renderer_copy_hud(uint16_t *framebuffer)
 {
-    if (!hud_dirty) return false;
-    copy_rgb565(hud_surface, framebuffer, HUD_WIDTH * GAME_HEIGHT);
-    hud_dirty = false;
+    if (hud_dirty_top >= hud_dirty_bottom) return false;
+    const int count = hud_dirty_bottom - hud_dirty_top;
+    if (framebuffer != hud_last_framebuffer || count == GAME_HEIGHT) {
+        copy_rgb565(hud_surface, framebuffer, HUD_WIDTH * GAME_HEIGHT);
+    } else {
+        // Both surfaces store LCD columns in reverse Y order.
+        const int start = GAME_HEIGHT - hud_dirty_bottom;
+        const uint32_t *pixels = (const uint32_t *)plutovg_surface_get_data(hud_surface);
+        for (int x = 0; x < HUD_WIDTH; ++x) {
+            const int offset = x * GAME_HEIGHT + start;
+            convert_rgb565(pixels + offset, framebuffer + offset, count);
+        }
+    }
+    hud_last_framebuffer = framebuffer;
+    hud_dirty_top = GAME_HEIGHT;
+    hud_dirty_bottom = 0;
     return true;
 }
 

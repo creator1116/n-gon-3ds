@@ -82,6 +82,17 @@ int ngon_quickjs_set_array_item(JSContext *ctx, JSValueConst array, uint32_t ind
     return 1;
 }
 
+int ngon_quickjs_set_array_length(JSContext *ctx, JSValueConst array, uint32_t length)
+{
+    if (JS_IsObject(array)) {
+        JSObject *object = JS_VALUE_GET_OBJ(array);
+        if (object->class_id == JS_CLASS_ARRAY) {
+            return set_array_length(ctx, object, js_uint32(length), JS_PROP_THROW);
+        }
+    }
+    return JS_SetProperty(ctx, array, JS_ATOM_length, js_uint32(length));
+}
+
 uint32_t ngon_quickjs_read_points(JSValueConst array, JSAtom x, JSAtom y, Point *points, uint32_t count)
 {
     const JSValue *values = dense_values(array, count);
