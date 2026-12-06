@@ -92,6 +92,31 @@ typedef struct {
     SolverContact contacts[2];
 } SolverPair;
 
+static void *solver_workspace;
+static size_t solver_workspace_size;
+static bool solver_workspace_busy;
+
+static void *acquire_solver_workspace(JSContext *ctx, size_t bytes)
+{
+    // An accessor can re-enter Matter while the current solver is still active.
+    if (solver_workspace_busy) return js_malloc(ctx, bytes);
+    if (solver_workspace_size < bytes) {
+        const size_t capacity = bytes + bytes / 4;
+        void *grown = js_realloc(ctx, solver_workspace, capacity);
+        if (!grown) return NULL;
+        solver_workspace = grown;
+        solver_workspace_size = capacity;
+    }
+    solver_workspace_busy = true;
+    return solver_workspace;
+}
+
+static void release_solver_workspace(JSContext *ctx, void *buffer)
+{
+    if (buffer == solver_workspace) solver_workspace_busy = false;
+    else js_free(ctx, buffer);
+}
+
 static double number(JSContext *ctx, JSValueConst value)
 {
     const int tag = JS_VALUE_GET_TAG(value);
@@ -1898,9 +1923,12 @@ static JSValue solve_velocity(JSContext *ctx, JSValueConst self, int argc, JSVal
     if (!count || !rounds) return JS_TRUE;
     if (count > 1024 || rounds > 16) return JS_FALSE;
     const uint32_t index_size = body_index_size(count);
-    SolverPair *pairs = js_malloc(ctx, count * sizeof(*pairs));
-    SolverBody *bodies = js_malloc(ctx, count * 2 * sizeof(*bodies) + index_size * sizeof(BodyIndex));
-    if (!pairs || !bodies) { js_free(ctx, pairs); js_free(ctx, bodies); return JS_EXCEPTION; }
+    _Static_assert(_Alignof(SolverPair) >= _Alignof(SolverBody), "velocity workspace body alignment");
+    _Static_assert(_Alignof(SolverBody) >= _Alignof(BodyIndex), "velocity workspace lookup alignment");
+    const size_t bytes = count * (sizeof(SolverPair) + 2 * sizeof(SolverBody)) + index_size * sizeof(BodyIndex);
+    SolverPair *pairs = acquire_solver_workspace(ctx, bytes);
+    if (!pairs) return JS_EXCEPTION;
+    SolverBody *bodies = (SolverBody *)(pairs + count);
     BodyIndex *lookup = (BodyIndex *)(bodies + count * 2);
     memset(lookup, 0, index_size * sizeof(*lookup));
     double scale = number(ctx, args[1]);
@@ -1951,8 +1979,7 @@ static JSValue solve_velocity(JSContext *ctx, JSValueConst self, int argc, JSVal
         JS_FreeValue(ctx, body->velocity_vector);
         JS_FreeValue(ctx, body->object);
     }
-    js_free(ctx, pairs);
-    js_free(ctx, bodies);
+    release_solver_workspace(ctx, pairs);
     return JS_NewBool(ctx, supported);
 }
 
@@ -2003,7 +2030,7 @@ static JSValue broadphase(JSContext *ctx, JSValueConst self, int argc, JSValueCo
     enum { max_sweep_bodies = 1024 };
     if (count > max_sweep_bodies) return JS_UNDEFINED;
     SweepBody local[128];
-    SweepBody *bodies = count <= 128 ? local : js_malloc(ctx, count * sizeof(*bodies));
+    SweepBody *bodies = count <= 128 ? local : acquire_solver_workspace(ctx, count * sizeof(*bodies));
     if (!bodies) return JS_EXCEPTION;
     JSValue table = JS_UNDEFINED;
     JSValue result = JS_UNDEFINED;
@@ -2012,7 +2039,7 @@ static JSValue broadphase(JSContext *ctx, JSValueConst self, int argc, JSValueCo
         result = JS_IsException(table) ? JS_EXCEPTION : JS_NewArray(ctx);
         if (JS_IsException(result)) {
             JS_FreeValue(ctx, table);
-            if (bodies != local) js_free(ctx, bodies);
+            if (bodies != local) release_solver_workspace(ctx, bodies);
             return result;
         }
     }
@@ -2086,7 +2113,7 @@ static JSValue broadphase(JSContext *ctx, JSValueConst self, int argc, JSValueCo
 cleanup:
     JS_FreeValue(ctx, table);
     for (uint32_t i = 0; i < count; ++i) JS_FreeValue(ctx, bodies[i].object);
-    if (bodies != local) js_free(ctx, bodies);
+    if (bodies != local) release_solver_workspace(ctx, bodies);
     return result;
 }
 
@@ -2157,9 +2184,12 @@ static JSValue solve_position(JSContext *ctx, JSValueConst self, int argc, JSVal
     if (!count || !rounds) return JS_TRUE;
     if (count > 1024 || rounds > 16) return JS_FALSE;
     const uint32_t index_size = body_index_size(count);
-    PositionPair *pairs = js_malloc(ctx, count * sizeof(*pairs));
-    PositionBody *bodies = js_malloc(ctx, count * 2 * sizeof(*bodies) + index_size * sizeof(BodyIndex));
-    if (!pairs || !bodies) { js_free(ctx, pairs); js_free(ctx, bodies); return JS_EXCEPTION; }
+    _Static_assert(_Alignof(PositionPair) >= _Alignof(PositionBody), "position workspace body alignment");
+    _Static_assert(_Alignof(PositionBody) >= _Alignof(BodyIndex), "position workspace lookup alignment");
+    const size_t bytes = count * (sizeof(PositionPair) + 2 * sizeof(PositionBody)) + index_size * sizeof(BodyIndex);
+    PositionPair *pairs = acquire_solver_workspace(ctx, bytes);
+    if (!pairs) return JS_EXCEPTION;
+    PositionBody *bodies = (PositionBody *)(pairs + count);
     BodyIndex *lookup = (BodyIndex *)(bodies + count * 2);
     memset(lookup, 0, index_size * sizeof(*lookup));
     const double time_scale = number(ctx, args[1]);
@@ -2214,8 +2244,7 @@ static JSValue solve_position(JSContext *ctx, JSValueConst self, int argc, JSVal
         JS_FreeValue(ctx, bodies[i].vector);
         JS_FreeValue(ctx, bodies[i].object);
     }
-    js_free(ctx, pairs);
-    js_free(ctx, bodies);
+    release_solver_workspace(ctx, pairs);
     return JS_TRUE;
 }
 
@@ -2353,6 +2382,10 @@ void physics_install(JSContext *ctx, JSValueConst global)
 
 void physics_destroy(JSContext *ctx)
 {
+    js_free(ctx, solver_workspace);
+    solver_workspace = NULL;
+    solver_workspace_size = 0;
+    solver_workspace_busy = false;
     clear_polygon_cache(ctx);
     polygon_cache_enabled = false;
     for (unsigned i = 0; i < PAIR_KEY_SLOTS; ++i) {

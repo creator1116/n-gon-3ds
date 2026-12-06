@@ -3,6 +3,8 @@
 
 #include "quickjs.h"
 
+size_t ngon_quickjs_heap_size(JSRuntime *runtime);
+
 typedef struct { double x, y; } Point;
 
 bool ngon_quickjs_read_point(JSValueConst object, JSAtom x, JSAtom y, double *px, double *py);

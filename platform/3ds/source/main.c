@@ -6,6 +6,7 @@
 #include <sys/stat.h>
 
 #include "quickjs.h"
+#include "quickjs_points.h"
 #include "physics.h"
 #include "renderer.h"
 
@@ -366,7 +367,11 @@ int main(void)
     const u32 exit_keys = KEY_START | KEY_SELECT;
     bool show_console = true;
     bool presented = false;
+    const size_t collection_growth = 1536 * 1024;
+    size_t gc_threshold = runtime ? JS_GetGCThreshold(runtime) : 0;
+    size_t soft_gc_limit = runtime ? ngon_quickjs_heap_size(runtime) + collection_growth : 0;
     while (aptMainLoop()) {
+        const u64 work_begin = svcGetSystemTick();
         hidScanInput();
         u32 held = hidKeysHeld();
         u32 pressed = hidKeysDown();
@@ -397,6 +402,24 @@ int main(void)
         if ((playing && renderer_copy_hud(bottom)) || show_console) {
             GSPGPU_FlushDataCache(bottom, HUD_WIDTH * GAME_HEIGHT * sizeof(*bottom));
             show_console = false;
+        }
+        if (playing) {
+            const size_t heap = ngon_quickjs_heap_size(runtime);
+            const size_t threshold = JS_GetGCThreshold(runtime);
+            if (threshold != gc_threshold) {
+                gc_threshold = threshold;
+                soft_gc_limit = heap + collection_growth;
+            }
+            // Collect after handing off a frame so the renderer does not wait
+            // on collection. QuickJS keeps its automatic threshold as a fallback.
+            if (presented && heap >= soft_gc_limit && (heap - soft_gc_limit >= collection_growth / 2 ||
+                svcGetSystemTick() - work_begin < SYSCLOCK_ARM11 * 24ull / 1000)) {
+                JS_RunGC(runtime);
+                const size_t live = ngon_quickjs_heap_size(runtime);
+                soft_gc_limit = live + collection_growth;
+                gc_threshold = live + (live >> 1);
+                JS_SetGCThreshold(runtime, gc_threshold);
+            }
         }
         // Consume a VBlank that occurred during a long simulation frame.
         // Forcing a fresh VBlank here would add another display interval.

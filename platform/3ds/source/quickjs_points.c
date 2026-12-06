@@ -1,6 +1,11 @@
 #include "quickjs.c"
 #include "quickjs_points.h"
 
+size_t ngon_quickjs_heap_size(JSRuntime *runtime)
+{
+    return runtime->malloc_state.malloc_size;
+}
+
 /* Matter vectors begin with two ordinary numeric own properties. Keep the
    general QuickJS property APIs for every other object shape. */
 static JSProperty *point_properties(JSValueConst value, JSAtom x, JSAtom y, bool writable)
