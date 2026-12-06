@@ -776,22 +776,46 @@ static JSValue find_body_pair(JSContext *ctx, JSValueConst self, int argc, JSVal
     return JS_NewUint32(ctx, index);
 }
 
-static bool pair_materials(JSContext *ctx, JSValueConst a, JSValueConst b, double values[5])
+enum { PAIR_MATERIAL_SLOTS = 128, PAIR_MATERIAL_PROBES = 8 };
+static const enum SolverField material_fields[] = {INVERSE_MASS, FRICTION, STATIC_FRICTION, RESTITUTION, SLOP};
+
+typedef struct {
+    const void *body;
+    double values[5];
+} PairMaterial;
+
+static const double *body_material(JSValueConst body, PairMaterial *cache)
 {
-    static const enum SolverField fields[] = {INVERSE_MASS, FRICTION, STATIC_FRICTION, RESTITUTION, SLOP};
-    for (unsigned i = 0; i < sizeof(fields) / sizeof(fields[0]); ++i) {
-        double x, y;
-        if (!ngon_quickjs_read_number(a, solver_atoms[fields[i]], &x) ||
-            !ngon_quickjs_read_number(b, solver_atoms[fields[i]], &y)) {
-            JSValue left = JS_GetProperty(ctx, a, solver_atoms[fields[i]]);
-            JSValue right = JS_GetProperty(ctx, b, solver_atoms[fields[i]]);
-            const bool numeric = JS_IsNumber(left) && JS_IsNumber(right);
-            x = numeric ? number(ctx, left) : 0;
-            y = numeric ? number(ctx, right) : 0;
-            JS_FreeValue(ctx, right);
-            JS_FreeValue(ctx, left);
-            if (!numeric) return false;
+    if (!cache || !JS_IsObject(body)) return NULL;
+    const void *key = JS_VALUE_GET_PTR(body);
+    const uintptr_t address = (uintptr_t)key;
+    unsigned slot = ((address >> 4) ^ (address >> 12)) & (PAIR_MATERIAL_SLOTS - 1);
+    for (unsigned i = 0; i < PAIR_MATERIAL_PROBES; ++i) {
+        PairMaterial *entry = &cache[slot];
+        if (entry->body == key) return entry->values;
+        if (!entry->body) {
+            for (unsigned field = 0; field < sizeof(material_fields) / sizeof(material_fields[0]); ++field) {
+                if (!ngon_quickjs_read_number(body, solver_atoms[material_fields[field]], &entry->values[field])) return NULL;
+            }
+            entry->body = key;
+            return entry->values;
         }
+        slot = (slot + 1) & (PAIR_MATERIAL_SLOTS - 1);
+    }
+    return NULL;
+}
+
+static bool pair_materials(JSValueConst a, JSValueConst b, PairMaterial *cache, double values[5])
+{
+    const double *first = body_material(a, cache);
+    const double *second = body_material(b, cache);
+    for (unsigned i = 0; i < sizeof(material_fields) / sizeof(material_fields[0]); ++i) {
+        double x, y;
+        if (first && second) {
+            x = first[i];
+            y = second[i];
+        } else if (!ngon_quickjs_read_number(a, solver_atoms[material_fields[i]], &x) ||
+            !ngon_quickjs_read_number(b, solver_atoms[material_fields[i]], &y)) return false;
         if (!i) values[i] = x + y;
         else if (i == 1) values[i] = x < y ? x : y;
         else values[i] = x > y ? x : y;
@@ -799,10 +823,8 @@ static bool pair_materials(JSContext *ctx, JSValueConst a, JSValueConst b, doubl
     return true;
 }
 
-static JSValue update_pair(JSContext *ctx, JSValueConst self, int argc, JSValueConst *args)
+static JSValue update_pair_contact(JSContext *ctx, JSValueConst *args, PairMaterial *cache)
 {
-    (void)self;
-    if (argc < 4) return JS_FALSE;
     JSValueConst pair = args[0], collision = args[1];
     JSValue supports = ngon_quickjs_get_field(ctx, collision, solver_atoms[SUPPORTS]);
     JSValue a = ngon_quickjs_get_field(ctx, collision, solver_atoms[PARENT_A]);
@@ -812,7 +834,7 @@ static JSValue update_pair(JSContext *ctx, JSValueConst self, int argc, JSValueC
     JSValue vertices[2] = {JS_UNDEFINED, JS_UNDEFINED};
     double material[5];
     JSValue result = JS_FALSE;
-    if (count <= 2 && pair_materials(ctx, a, b, material)) {
+    if (count <= 2 && pair_materials(a, b, cache, material)) {
         uint32_t a_count;
         if (!ngon_quickjs_array_field_length(a, solver_atoms[VERTICES], &a_count)) {
             JSValue body_vertices = JS_GetProperty(ctx, a, solver_atoms[VERTICES]);
@@ -833,15 +855,14 @@ static JSValue update_pair(JSContext *ctx, JSValueConst self, int argc, JSValueC
             indices[i] = (uint32_t)vertex_index + (belongs_to_a ? 0 : a_count);
         }
         if (valid) {
-            static const enum SolverField fields[] = {INVERSE_MASS, FRICTION, STATIC_FRICTION, RESTITUTION, SLOP};
             JSValue table = ngon_quickjs_get_field(ctx, pair, solver_atoms[CONTACT_TABLE]);
             JSValue active = ngon_quickjs_get_field(ctx, pair, solver_atoms[CONTACTS]);
             ngon_quickjs_set_field(ctx, pair, solver_atoms[ACTIVE], JS_TRUE);
             ngon_quickjs_set_field(ctx, pair, solver_atoms[TIME_UPDATED], JS_DupValue(ctx, args[2]));
             ngon_quickjs_set_field(ctx, pair, solver_atoms[COLLISION], JS_DupValue(ctx, collision));
             ngon_quickjs_set_field(ctx, pair, solver_atoms[SEPARATION], ngon_quickjs_get_field(ctx, collision, solver_atoms[DEPTH]));
-            for (unsigned i = 0; i < sizeof(fields) / sizeof(fields[0]); ++i) {
-                ngon_quickjs_set_field(ctx, pair, solver_atoms[fields[i]], JS_NewFloat64(ctx, material[i]));
+            for (unsigned i = 0; i < sizeof(material_fields) / sizeof(material_fields[0]); ++i) {
+                ngon_quickjs_set_field(ctx, pair, solver_atoms[material_fields[i]], JS_NewFloat64(ctx, material[i]));
             }
             ngon_quickjs_set_field(ctx, collision, solver_atoms[PAIR], JS_DupValue(ctx, pair));
             result = JS_TRUE;
@@ -856,7 +877,10 @@ static JSValue update_pair(JSContext *ctx, JSValueConst self, int argc, JSValueC
                     }
                     JS_SetPropertyUint32(ctx, table, indices[i], JS_DupValue(ctx, contact));
                 }
-                JS_SetPropertyUint32(ctx, active, i, contact);
+                if (ngon_quickjs_set_array_item(ctx, active, i, contact) < 0) {
+                    result = JS_EXCEPTION;
+                    break;
+                }
             }
             if (!JS_IsException(result)) JS_SetProperty(ctx, active, length_atom, JS_NewUint32(ctx, count));
             JS_FreeValue(ctx, table);
@@ -869,6 +893,12 @@ static JSValue update_pair(JSContext *ctx, JSValueConst self, int argc, JSValueC
     JS_FreeValue(ctx, b);
     JS_FreeValue(ctx, supports);
     return result;
+}
+
+static JSValue update_pair(JSContext *ctx, JSValueConst self, int argc, JSValueConst *args)
+{
+    (void)self;
+    return argc < 4 ? JS_FALSE : update_pair_contact(ctx, args, NULL);
 }
 
 static JSAtom pair_atom(JSContext *ctx, JSValueConst pair)
@@ -910,6 +940,9 @@ static bool update_pairs(JSContext *ctx, JSValueConst *args, JSValueConst table,
         if (result < 0) return false;
     }
     uint32_t start_count = 0, active_count = 0;
+    // Body materials are shared across contacts during the bundled pair pass.
+    PairMaterial materials[PAIR_MATERIAL_SLOTS] = {0};
+    PairMaterial *material_cache = materials;
     for (uint32_t i = 0; i < collision_count; ++i) {
         JSValue collision = JS_GetPropertyUint32(ctx, args[1], i);
         JSValue pair = ngon_quickjs_get_field(ctx, collision, solver_atoms[PAIR]);
@@ -920,8 +953,10 @@ static bool update_pairs(JSContext *ctx, JSValueConst *args, JSValueConst table,
                 was_active ? active_count++ : start_count++, JS_DupValue(ctx, pair)) >= 0;
             if (ok) {
                 JSValue values[] = {pair, collision, args[2], args[5]};
-                JSValue result = update_pair(ctx, JS_UNDEFINED, 4, values);
+                JSValue result = update_pair_contact(ctx, values, material_cache);
                 if (JS_IsBool(result) && !JS_VALUE_GET_BOOL(result)) {
+                    // A JavaScript accessor may change previously read materials.
+                    material_cache = NULL;
                     result = JS_Call(ctx, args[4], JS_UNDEFINED, 3, values);
                 }
                 ok = !JS_IsException(result);
