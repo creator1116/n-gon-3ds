@@ -11,6 +11,7 @@ bool ngon_quickjs_read_point(JSValueConst object, JSAtom x, JSAtom y, double *px
 bool ngon_quickjs_write_point(JSValueConst object, JSAtom x, JSAtom y, double px, double py);
 bool ngon_quickjs_array_length(JSValueConst array, uint32_t *length);
 bool ngon_quickjs_array_field_length(JSValueConst object, JSAtom field, uint32_t *length);
+JSValue ngon_quickjs_get_array_item(JSContext *ctx, JSValueConst array, uint32_t index);
 int ngon_quickjs_set_array_item(JSContext *ctx, JSValueConst array, uint32_t index, JSValue value);
 bool ngon_quickjs_read_field(JSValueConst object, JSAtom field, JSValue *value);
 JSValue ngon_quickjs_get_field(JSContext *ctx, JSValueConst object, JSAtom field);

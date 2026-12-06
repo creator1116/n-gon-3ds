@@ -67,15 +67,19 @@ static const JSValue *dense_values(JSValueConst value, uint32_t count)
     return array->u.array.u.values;
 }
 
+JSValue ngon_quickjs_get_array_item(JSContext *ctx, JSValueConst array, uint32_t index)
+{
+    const JSValue *values = index < UINT32_MAX ? dense_values(array, index + 1) : NULL;
+    return values ? JS_DupValue(ctx, values[index]) : JS_GetPropertyUint32(ctx, array, index);
+}
+
 int ngon_quickjs_set_array_item(JSContext *ctx, JSValueConst array, uint32_t index, JSValue value)
 {
     const JSValue *values = index < UINT32_MAX ? dense_values(array, index + 1) : NULL;
-    if (values && JS_IsObject(value) && JS_IsObject(values[index]) &&
-        JS_VALUE_GET_PTR(value) == JS_VALUE_GET_PTR(values[index])) {
-        JS_FreeValue(ctx, value);
-        return 1;
-    }
-    return JS_SetPropertyUint32(ctx, array, index, value);
+    if (!values) return JS_SetPropertyUint32(ctx, array, index, value);
+    JSObject *object = JS_VALUE_GET_OBJ(array);
+    set_value(ctx, &object->u.array.u.values[index], value);
+    return 1;
 }
 
 uint32_t ngon_quickjs_read_points(JSValueConst array, JSAtom x, JSAtom y, Point *points, uint32_t count)
