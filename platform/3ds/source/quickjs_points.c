@@ -91,15 +91,42 @@ uint32_t ngon_quickjs_move_points(JSValueConst array, JSAtom x, JSAtom y, uint32
     return i;
 }
 
+uint32_t ngon_quickjs_rotate_points(JSValueConst array, JSAtom x, JSAtom y, uint32_t count,
+    double cosine, double sine)
+{
+    const JSValue *values = dense_values(array, count);
+    if (!values) return 0;
+    uint32_t i = 0;
+    for (; i < count; ++i) {
+        JSProperty *fields = point_properties(values[i], x, y, true);
+        if (!fields) break;
+        const Point point = {point_number(fields[0].u.value), point_number(fields[1].u.value)};
+        const Point rotated = ngon_rotate_point(point, cosine, sine);
+        fields[0].u.value = __JS_NewFloat64(rotated.x);
+        fields[1].u.value = __JS_NewFloat64(rotated.y);
+    }
+    return i;
+}
+
 static JSProperty *own_data_property(JSValueConst value, JSAtom field, bool writable)
 {
     if (!JS_IsObject(value)) return NULL;
     JSObject *object = JS_VALUE_GET_OBJ(value);
     if (object->class_id != JS_CLASS_OBJECT) return NULL;
-    JSProperty *property;
-    const JSShapeProperty *shape = find_own_property(&property, object, field);
     const unsigned mask = JS_PROP_TMASK | (writable ? JS_PROP_WRITABLE : 0);
     const unsigned flags = writable ? JS_PROP_WRITABLE : JS_PROP_NORMAL;
+    // Matter uses the same field order for many bodies and contacts. Verify
+    // the atom and flags against each object's shape before using the hint.
+    static uint16_t slots[512];
+    const unsigned bucket = field & 511;
+    const unsigned slot = slots[bucket];
+    const JSShapeProperty *fields = get_shape_prop(object->shape);
+    if (slot < object->shape->prop_count && fields[slot].atom == field) {
+        return (fields[slot].flags & mask) == flags ? &object->prop[slot] : NULL;
+    }
+    JSProperty *property;
+    const JSShapeProperty *shape = find_own_property(&property, object, field);
+    if (shape && shape - fields <= UINT16_MAX) slots[bucket] = (uint16_t)(shape - fields);
     return shape && (shape->flags & mask) == flags ? property : NULL;
 }
 
@@ -107,6 +134,14 @@ bool ngon_quickjs_array_field_length(JSValueConst object, JSAtom field, uint32_t
 {
     const JSProperty *property = own_data_property(object, field, false);
     return property && ngon_quickjs_array_length(property->u.value, length);
+}
+
+bool ngon_quickjs_read_field(JSValueConst object, JSAtom field, JSValue *value)
+{
+    const JSProperty *property = own_data_property(object, field, false);
+    if (!property) return false;
+    *value = property->u.value;
+    return true;
 }
 
 JSValue ngon_quickjs_get_field(JSContext *ctx, JSValueConst object, JSAtom field)
@@ -135,6 +170,22 @@ bool ngon_quickjs_read_bounds(JSValueConst body, JSAtom bounds, JSAtom min, JSAt
     const JSProperty *property = own_data_property(body, bounds, false);
     return property && ngon_quickjs_read_point_field(property->u.value, min, x, y, &lower->x, &lower->y) &&
         ngon_quickjs_read_point_field(property->u.value, max, x, y, &upper->x, &upper->y);
+}
+
+uint32_t ngon_quickjs_scan_bounds(JSValueConst bodies, JSAtom bounds, JSAtom min, JSAtom max, JSAtom x, JSAtom y,
+    Point low, Point high, uint32_t index, uint32_t end, bool *matched)
+{
+    *matched = false;
+    const JSValue *values = dense_values(bodies, end);
+    if (!values) return index;
+    for (; index < end; ++index) {
+        Point lower, upper;
+        if (!ngon_quickjs_read_bounds(values[index], bounds, min, max, x, y, &lower, &upper)) break;
+        if (lower.x > high.x || upper.x < low.x || lower.y > high.y || upper.y < low.y) continue;
+        *matched = lower.x <= high.x && upper.x >= low.x && lower.y <= high.y && upper.y >= low.y;
+        break;
+    }
+    return index;
 }
 
 bool ngon_quickjs_clear_force(JSValueConst body, JSAtom force, JSAtom torque, JSAtom x, JSAtom y)

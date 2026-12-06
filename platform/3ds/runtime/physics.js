@@ -116,6 +116,11 @@ function installNativePhysics() {
 
 function installNativeQueries() {
     const { Query, Common } = Matter;
+    if (typeof __traceMatterVertices === "function" && typeof vertexCollision === "function") {
+        const originalVertexCollision = vertexCollision;
+        vertexCollision = (start, end, domains, minDistance2 = 0) =>
+            __traceMatterVertices(start, end, domains, minDistance2) ?? originalVertexCollision(start, end, domains, minDistance2);
+    }
     const ray = Query.ray;
     const rayAny = Query.rayAny;
     const rectangle = Matter.Bodies.rectangle;

@@ -42,7 +42,7 @@ $(FONT)/Abel-Regular.ttf $(FONT)/OFL.txt:
 	curl --fail --silent --show-error --location https://raw.githubusercontent.com/google/fonts/3b99d83d2625944fc0b8bd328d793fa819b92381/ofl/abel/$(@F) --output $@.tmp
 	mv $@.tmp $@
 
-$(BUILD)/physics.o $(BUILD)/quickjs.o: CFLAGS += $(LTO)
+$(BUILD)/physics.o $(BUILD)/quickjs.o: CFLAGS += $(LTO) -O3
 $(BUILD)/physics.o: CFLAGS += -fno-math-errno
 $(RENDER_OBJECTS): CFLAGS += $(LTO) -fno-math-errno
 
@@ -70,7 +70,7 @@ $(addprefix $(BUILD)/,$(addsuffix .o,$(VG_SRC))): $(BUILD)/%.o: $(VG_PORT)/.read
 	$(CC) $(CPPFLAGS) $(CFLAGS) -DNDEBUG -DPLUTOVG_BUILD_STATIC -DPLUTOVG_DISABLE_FONT_FACE_CACHE_LOAD -c $(VG_PORT)/$*.c -o $@
 
 $(BUILD)/n-gon.elf: $(OBJECTS)
-	$(CC) $(ARCH) -O2 $(LTO) -specs=3dsx.specs -Wl,--gc-sections $^ -L$(CTRU)/lib -lctru -lm -o $@
+	$(CC) $(ARCH) -O3 $(LTO) -specs=3dsx.specs -Wl,--gc-sections $^ -L$(CTRU)/lib -lctru -lm -o $@
 
 $(ROMFS)/.ready: FORCE | deps
 	mkdir -p $(ROMFS)/licenses

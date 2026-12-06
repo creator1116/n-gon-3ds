@@ -12,7 +12,7 @@ enum { PAIR_KEY_SLOTS = 1024 };
 
 typedef struct { const Point *points; uint32_t length; unsigned cache_slot; } Polygon;
 typedef struct { double min, max; } Projection;
-typedef struct { JSValue vertices; Polygon polygon, axes; } ContactShape;
+typedef struct { JSValue vertices; Polygon polygon, axes; unsigned cache_slot; } ContactShape;
 typedef struct {
     JSValue array;
     Polygon polygon;
@@ -22,7 +22,14 @@ typedef struct {
     Point lower, upper;
     bool bounds_ready;
 } CachedPolygon;
-typedef struct { const void *key; JSValue body; ContactShape shape; } CachedContact;
+typedef struct {
+    const void *key;
+    JSValue body;
+    ContactShape shape;
+    Point position;
+    double id;
+    bool has_position, has_id;
+} CachedContact;
 typedef struct { uint32_t low, high; JSAtom atom; } CachedPairKey;
 
 static Point polygon_points[POLYGON_POINTS];
@@ -47,7 +54,7 @@ enum SolverField {
     LENGTH, STIFFNESS, DAMPING, ANGULAR_STIFFNESS, CONSTRAINT_IMPULSE, ID,
     TIME_UPDATED, DEPTH, PAIR, SUPPORTS, CONTACT_TABLE, VERTEX_BODY, NOT_HOLDABLE,
     ACCELERATION, MOB_GRAVITY, PAIR_TABLE, COLLIDED, PARENT, PAIR_LIST, CONFIRMED,
-    COLLISION_START, COLLISION_ACTIVE, COLLISION_END, FIELD_COUNT
+    COLLISION_START, COLLISION_ACTIVE, COLLISION_END, MOB, ALIVE, RAY_DISTANCE, RAY_BODY, RAY_V1, RAY_V2, FIELD_COUNT
 };
 
 static JSAtom solver_atoms[FIELD_COUNT];
@@ -61,7 +68,7 @@ static const char *solver_names[FIELD_COUNT] = {
     "length", "stiffness", "damping", "angularStiffness", "constraintImpulse", "id",
     "timeUpdated", "depth", "pair", "supports", "contacts", "body", "isNotHoldable",
     "accelMag", "g", "table", "collided", "parent", "list", "confirmedActive",
-    "collisionStart", "collisionActive", "collisionEnd",
+    "collisionStart", "collisionActive", "collisionEnd", "mob", "alive", "dist2", "who", "v1", "v2",
 };
 
 typedef struct {
@@ -202,7 +209,7 @@ static Polygon read_polygon(JSContext *ctx, JSValueConst array, Point *scratch)
 
 static Point rotate(Point point, double cosine, double sine)
 {
-    return (Point){point.x * cosine - point.y * sine, point.x * sine + point.y * cosine};
+    return ngon_rotate_point(point, cosine, sine);
 }
 
 static double dot(Point point, Point axis)
@@ -219,8 +226,8 @@ static void update_bounds(JSContext *ctx, JSValueConst bounds, Point minimum, Po
         if (velocity.y > 0) maximum.y += velocity.y;
         else minimum.y += velocity.y;
     }
-    JSValue min_value = JS_GetProperty(ctx, bounds, min_atom);
-    JSValue max_value = JS_GetProperty(ctx, bounds, max_atom);
+    JSValue min_value = ngon_quickjs_get_field(ctx, bounds, min_atom);
+    JSValue max_value = ngon_quickjs_get_field(ctx, bounds, max_atom);
     write_point(ctx, min_value, minimum);
     write_point(ctx, max_value, maximum);
     JS_FreeValue(ctx, min_value);
@@ -251,15 +258,16 @@ static void transform_vertices(JSContext *ctx, JSValueConst vertices, JSValueCon
 static void move_shape(JSContext *ctx, JSValueConst part, Point movement, Point velocity, Point origin,
     double cosine, double sine, bool turn)
 {
-    JSValue vertices = JS_GetProperty(ctx, part, solver_atoms[VERTICES]);
-    JSValue bounds = JS_GetProperty(ctx, part, solver_atoms[BOUNDS]);
+    JSValue vertices = ngon_quickjs_get_field(ctx, part, solver_atoms[VERTICES]);
+    JSValue bounds = ngon_quickjs_get_field(ctx, part, solver_atoms[BOUNDS]);
     transform_vertices(ctx, vertices, bounds, movement, true, &velocity, origin, cosine, sine, turn);
     JS_FreeValue(ctx, vertices);
     JS_FreeValue(ctx, bounds);
     if (turn) {
-        JSValue axes = JS_GetProperty(ctx, part, solver_atoms[AXES]);
+        JSValue axes = ngon_quickjs_get_field(ctx, part, solver_atoms[AXES]);
         const uint32_t length = count_values(ctx, axes);
-        for (uint32_t i = 0; i < length; ++i) {
+        const uint32_t rotated = ngon_quickjs_rotate_points(axes, x_atom, y_atom, length, cosine, sine);
+        for (uint32_t i = rotated; i < length; ++i) {
             JSValue axis = JS_GetPropertyUint32(ctx, axes, i);
             write_point(ctx, axis, rotate(read_point(ctx, axis), cosine, sine));
             JS_FreeValue(ctx, axis);
@@ -470,17 +478,43 @@ static bool read_contact_shape(JSContext *ctx, JSValueConst body, ContactShape *
             slot = (slot + 1) & (POLYGON_SLOTS - 1);
         }
     }
-    shape->vertices = JS_GetProperty(ctx, body, solver_atoms[VERTICES]);
-    JSValue axes = JS_GetProperty(ctx, body, solver_atoms[AXES]);
+    shape->cache_slot = 0;
+    shape->vertices = ngon_quickjs_get_field(ctx, body, solver_atoms[VERTICES]);
+    JSValue axes = ngon_quickjs_get_field(ctx, body, solver_atoms[AXES]);
     shape->polygon = read_polygon(ctx, shape->vertices, vertex_storage);
     shape->axes = read_polygon(ctx, axes, axis_storage);
     JS_FreeValue(ctx, axes);
     if (entry && shape->polygon.cache_slot && shape->axes.cache_slot) {
         // The polygon cache retains vertices and coordinates for this pass.
+        shape->cache_slot = slot + 1;
         *entry = (CachedContact){.key = key, .body = JS_DupValue(ctx, body), .shape = *shape};
         contact_slots[contact_count++] = slot;
     }
     return true;
+}
+
+static Point contact_position(JSContext *ctx, JSValueConst body, const ContactShape *shape)
+{
+    if (shape->cache_slot) {
+        CachedContact *entry = &contact_shapes[shape->cache_slot - 1];
+        if (!entry->has_position) {
+            entry->has_position = ngon_quickjs_read_point_field(body, solver_atoms[POSITION], x_atom, y_atom,
+                &entry->position.x, &entry->position.y);
+        }
+        if (entry->has_position) return entry->position;
+    }
+    return solver_point(ctx, body, POSITION);
+}
+
+static bool contact_id(JSContext *ctx, JSValueConst body, const ContactShape *shape, double *id)
+{
+    if (shape->cache_slot) {
+        CachedContact *entry = &contact_shapes[shape->cache_slot - 1];
+        if (!entry->has_id) entry->has_id = ngon_quickjs_read_number(body, solver_atoms[ID], &entry->id);
+        if (entry->has_id) { *id = entry->id; return true; }
+    } else if (ngon_quickjs_read_number(body, solver_atoms[ID], id)) return true;
+    *id = read_number(ctx, body, solver_atoms[ID]);
+    return false;
 }
 
 typedef struct {
@@ -533,11 +567,9 @@ static int contact_manifold(JSContext *ctx, JSValueConst a, JSValueConst b, Cont
     if (first.depth == DBL_MAX || second.depth == DBL_MAX) return -1;
     const bool first_axis = first.depth < second.depth;
     Point normal = first_axis ? shape_a->axes.points[first.axis] : shape_b->axes.points[second.axis];
-    Point pos_a = solver_point(ctx, a, POSITION), pos_b = solver_point(ctx, b, POSITION);
-    const bool numeric_a = ngon_quickjs_read_number(a, solver_atoms[ID], &result->id_a);
-    const bool numeric_b = ngon_quickjs_read_number(b, solver_atoms[ID], &result->id_b);
-    if (!numeric_a) result->id_a = read_number(ctx, a, solver_atoms[ID]);
-    if (!numeric_b) result->id_b = read_number(ctx, b, solver_atoms[ID]);
+    Point pos_a = contact_position(ctx, a, shape_a), pos_b = contact_position(ctx, b, shape_b);
+    const bool numeric_a = contact_id(ctx, a, shape_a, &result->id_a);
+    const bool numeric_b = contact_id(ctx, b, shape_b, &result->id_b);
     result->numeric_ids = numeric_a && numeric_b;
     const bool swap = !(result->id_a < result->id_b);
     if (swap) {
@@ -964,15 +996,17 @@ static void move_parts(JSContext *ctx, JSValueConst body, Point movement, Point 
     Point origin, double spin)
 {
     const bool turn = spin != 0;
-    const double cosine = turn ? cos(spin) : 1;
-    const double sine = turn ? sin(spin) : 0;
-    JSValue parts = JS_GetProperty(ctx, body, solver_atoms[PARTS]);
+    // Below this angle, cos and sin round to 1 and to the input in binary64.
+    const bool use_trig = !(fabs(spin) <= 0x1p-27);
+    const double cosine = use_trig ? cos(spin) : 1;
+    const double sine = use_trig ? sin(spin) : spin;
+    JSValue parts = ngon_quickjs_get_field(ctx, body, solver_atoms[PARTS]);
     const uint32_t count = count_values(ctx, parts);
     for (uint32_t i = 0; i < count; ++i) {
         JSValue part = JS_GetPropertyUint32(ctx, parts, i);
         move_shape(ctx, part, movement, velocity, origin, cosine, sine, turn);
         if (i > 0) {
-            JSValue position = JS_GetProperty(ctx, part, solver_atoms[POSITION]);
+            JSValue position = ngon_quickjs_get_field(ctx, part, solver_atoms[POSITION]);
             Point center = read_point(ctx, position);
             center.x += movement.x;
             center.y += movement.y;
@@ -991,9 +1025,9 @@ static void move_parts(JSContext *ctx, JSValueConst body, Point movement, Point 
 
 static void integrate_body(JSContext *ctx, JSValueConst body, double delta, double time_scale, double correction)
 {
-    JSValue position = JS_GetProperty(ctx, body, solver_atoms[POSITION]);
-    JSValue previous = JS_GetProperty(ctx, body, solver_atoms[PREVIOUS]);
-    JSValue velocity = JS_GetProperty(ctx, body, solver_atoms[VELOCITY]);
+    JSValue position = ngon_quickjs_get_field(ctx, body, solver_atoms[POSITION]);
+    JSValue previous = ngon_quickjs_get_field(ctx, body, solver_atoms[PREVIOUS]);
+    JSValue velocity = ngon_quickjs_get_field(ctx, body, solver_atoms[VELOCITY]);
     const Point p = read_point(ctx, position);
     const Point last = read_point(ctx, previous);
     const Point force = solver_point(ctx, body, FORCE);
@@ -1141,7 +1175,11 @@ static JSValue steer_mob(JSContext *ctx, JSValueConst self, int argc, JSValueCon
     if (argc < 6) return JS_FALSE;
     const Point offset = {number(ctx, args[1]), number(ctx, args[2])};
     const bool repel = JS_ToBool(ctx, args[5]) > 0;
-    const double magnitude = repel ? 0 : hypot(offset.x, offset.y);
+    const double distance_squared = dot(offset, offset);
+    const bool ordinary = distance_squared >= 0x1p-100 && distance_squared <= 0x1p100;
+    double magnitude = 0;
+    if (ordinary && (repel || fabs(distance_squared - 1) >= 0x1p-45)) magnitude = sqrt(distance_squared);
+    else if (!repel) magnitude = hypot(offset.x, offset.y);
     if (!repel && magnitude <= 1) return JS_TRUE;
 
     double acceleration, mass, gravity;
@@ -1149,13 +1187,21 @@ static JSValue steer_mob(JSContext *ctx, JSValueConst self, int argc, JSValueCon
         !ngon_quickjs_read_number(args[0], solver_atoms[MASS], &mass) ||
         (!repel && !ngon_quickjs_read_number(args[0], solver_atoms[MOB_GRAVITY], &gravity))) return JS_FALSE;
 
-    JSValue force = JS_GetProperty(ctx, args[0], solver_atoms[FORCE]);
+    JSValue force = ngon_quickjs_get_field(ctx, args[0], solver_atoms[FORCE]);
     const Point previous = read_point(ctx, force);
     Point next;
     if (repel) {
-        const double angle = atan2(offset.y, offset.x);
+        Point direction;
+        if (ordinary) {
+            const double inverse = 1 / magnitude;
+            direction = (Point){offset.x * inverse, offset.y * inverse};
+        } else {
+            // Retain atan2's direction for a zero vector and extreme inputs.
+            const double angle = atan2(offset.y, offset.x);
+            direction = (Point){cos(angle), sin(angle)};
+        }
         const double strength = 2 * (acceleration * mass);
-        next = (Point){previous.x - strength * cos(angle), previous.y - strength * sin(angle)};
+        next = (Point){previous.x - strength * direction.x, previous.y - strength * direction.y};
     } else {
         const double strength = number(ctx, args[3]) * acceleration * mass / magnitude;
         const double counter_gravity = gravity != 0 && !isnan(gravity) ? number(ctx, args[4]) * mass * gravity : 0;
@@ -1310,6 +1356,11 @@ static JSValue any_in_bounds(JSContext *ctx, JSValueConst self, int argc, JSValu
     Point max = {number(ctx, args[3]), number(ctx, args[4])};
     const uint32_t count = count_values(ctx, args[0]);
     for (uint32_t i = 0; i < count; ++i) {
+        bool matched;
+        i = ngon_quickjs_scan_bounds(args[0], solver_atoms[BOUNDS], min_atom, max_atom, x_atom, y_atom,
+            min, max, i, count, &matched);
+        if (matched) return JS_TRUE;
+        if (i == count) break;
         JSValue body = JS_GetPropertyUint32(ctx, args[0], i);
         bool overlaps = body_overlaps(ctx, body, min, max);
         JS_FreeValue(ctx, body);
@@ -1413,8 +1464,10 @@ static bool make_matter_ray(MatterRay *ray, Point start, Point end, double width
     // degenerate or parsed differently by its SVG-path parser.
     if (!(length >= 1e-6 && length <= 1e8 && width >= 1e-100 && width <= 1e8) ||
         fmax(fmax(fabs(start.x), fabs(start.y)), fmax(fabs(end.x), fabs(end.y))) > 1e8) return false;
-    const double angle = atan2(difference.y, difference.x);
-    const double sine = sin(angle), cosine = cos(angle);
+    // The rotation is determined by the unit direction. The SAT below
+    // defers boundary cases to Matter, where atan2 rounding can matter.
+    const double cosine = difference.x / length, sine = difference.y / length;
+    const bool turn = difference.y != 0 || difference.x < 0;
     const Point center = {(start.x + end.x) * 0.5, (start.y + end.y) * 0.5};
     const Point local[4] = {{0, 0}, {length, 0}, {length, width}, {0, width}};
     const double area = length * width;
@@ -1425,7 +1478,7 @@ static bool make_matter_ray(MatterRay *ray, Point start, Point end, double width
     for (unsigned i = 0; i < 4; ++i) {
         // Body.setVertices translates to the body position prior to rotation.
         Point p = {(local[i].x - centroid.x) + center.x, (local[i].y - centroid.y) + center.y};
-        if (angle != 0) {
+        if (turn) {
             p = rotate((Point){p.x - center.x, p.y - center.y}, cosine, sine);
             p.x += center.x;
             p.y += center.y;
@@ -1457,8 +1510,8 @@ static int ray_overlap(const MatterRay *ray, Polygon polygon, Point axis)
 
 static int ray_hits_part(JSContext *ctx, const MatterRay *ray, JSValueConst part)
 {
-    JSValue vertices = JS_GetProperty(ctx, part, solver_atoms[VERTICES]);
-    JSValue axes_value = JS_GetProperty(ctx, part, solver_atoms[AXES]);
+    JSValue vertices = ngon_quickjs_get_field(ctx, part, solver_atoms[VERTICES]);
+    JSValue axes_value = ngon_quickjs_get_field(ctx, part, solver_atoms[AXES]);
     Point vertex_storage[MAX_NATIVE_VERTICES], axis_storage[MAX_NATIVE_VERTICES];
     Polygon polygon = read_polygon(ctx, vertices, vertex_storage);
     Polygon axes = read_polygon(ctx, axes_value, axis_storage);
@@ -1483,18 +1536,24 @@ static JSValue ray_any(JSContext *ctx, JSValueConst self, int argc, JSValueConst
     if (!make_matter_ray(&ray, read_point(ctx, args[1]), read_point(ctx, args[2]), number(ctx, args[3]))) return JS_UNDEFINED;
     const Point low = {ray.min.x - ray.tolerance, ray.min.y - ray.tolerance};
     const Point high = {ray.max.x + ray.tolerance, ray.max.y + ray.tolerance};
+    const Point inner_low = {ray.min.x + ray.tolerance, ray.min.y + ray.tolerance};
+    const Point inner_high = {ray.max.x - ray.tolerance, ray.max.y - ray.tolerance};
     const uint32_t count = count_values(ctx, args[0]);
     bool uncertain = false;
     for (uint32_t i = 0; i < count; ++i) {
+        bool matched;
+        i = ngon_quickjs_scan_bounds(args[0], solver_atoms[BOUNDS], min_atom, max_atom, x_atom, y_atom,
+            low, high, i, count, &matched);
+        if (i == count) break;
         JSValue body = JS_GetPropertyUint32(ctx, args[0], i);
-        if (body_overlaps(ctx, body, low, high)) {
-            JSValue parts = JS_GetProperty(ctx, body, solver_atoms[PARTS]);
+        if (matched || body_overlaps(ctx, body, low, high)) {
+            JSValue parts = ngon_quickjs_get_field(ctx, body, solver_atoms[PARTS]);
             const uint32_t size = count_values(ctx, parts);
             for (uint32_t j = size == 1 ? 0 : 1; j < size; ++j) {
                 JSValue part = JS_GetPropertyUint32(ctx, parts, j);
                 int hit = size == 1 || body_overlaps(ctx, part, low, high) ? ray_hits_part(ctx, &ray, part) : 0;
-                if (hit == 1 && (!body_overlaps(ctx, body, ray.min, ray.max) ||
-                    (size > 1 && !body_overlaps(ctx, part, ray.min, ray.max)))) hit = -1;
+                if (hit == 1 && (!body_overlaps(ctx, body, inner_low, inner_high) ||
+                    (size > 1 && !body_overlaps(ctx, part, inner_low, inner_high)))) hit = -1;
                 JS_FreeValue(ctx, part);
                 if (hit == 1) {
                     JS_FreeValue(ctx, parts);
@@ -1528,6 +1587,108 @@ static JSValue query_region(JSContext *ctx, JSValueConst self, int argc, JSValue
         JSValue body = JS_GetPropertyUint32(ctx, args[0], i);
         if (body_overlaps(ctx, body, min, max) != outside) JS_SetPropertyUint32(ctx, result, matches++, body);
         else JS_FreeValue(ctx, body);
+    }
+    return result;
+}
+
+typedef struct {
+    Point start, direction, low, high, hit;
+    double minimum_distance, distance;
+    JSValue body, first, second;
+} VertexRay;
+
+static bool trace_vertex_edges(JSContext *ctx, VertexRay *ray, JSValueConst body)
+{
+    JSValue vertices;
+    uint32_t length;
+    Point points[MAX_NATIVE_VERTICES];
+    if (!ngon_quickjs_read_field(body, solver_atoms[VERTICES], &vertices) ||
+        !ngon_quickjs_array_length(vertices, &length) || length > MAX_NATIVE_VERTICES ||
+        ngon_quickjs_read_points(vertices, x_atom, y_atom, points, length) != length) return false;
+    uint32_t best = length;
+    for (uint32_t i = 0; i < length; ++i) {
+        const Point first = points[i];
+        const Point second = points[i + 1 < length ? i + 1 : 0];
+        const Point edge = {second.x - first.x, second.y - first.y};
+        const Point offset = {ray->start.x - first.x, ray->start.y - first.y};
+        const double denominator = edge.y * ray->direction.x - edge.x * ray->direction.y;
+        if (denominator == 0) continue;
+        const double a = (edge.x * offset.y - edge.y * offset.x) / denominator;
+        if (!(a > 0 && a < 1)) continue;
+        const double b = (ray->direction.x * offset.y - ray->direction.y * offset.x) / denominator;
+        if (!(b >= 0 && b <= 1)) continue;
+        const Point hit = {ray->start.x + a * ray->direction.x, ray->start.y + a * ray->direction.y};
+        const Point delta = {ray->start.x - hit.x, ray->start.y - hit.y};
+        const double distance = dot(delta, delta);
+        if (distance >= ray->minimum_distance && distance < ray->distance) {
+            ray->hit = hit;
+            ray->distance = distance;
+            best = i;
+        }
+    }
+    if (best != length) {
+        JS_FreeValue(ctx, ray->body);
+        JS_FreeValue(ctx, ray->first);
+        JS_FreeValue(ctx, ray->second);
+        ray->body = JS_DupValue(ctx, body);
+        ray->first = JS_GetPropertyUint32(ctx, vertices, best);
+        ray->second = JS_GetPropertyUint32(ctx, vertices, best + 1 < length ? best + 1 : 0);
+    }
+    return true;
+}
+
+static bool trace_vertex_domain(JSContext *ctx, VertexRay *ray, JSValueConst domain)
+{
+    uint32_t length;
+    if (!ngon_quickjs_array_length(domain, &length)) return false;
+    for (uint32_t i = 0; i < length; ++i) {
+        bool matched;
+        i = ngon_quickjs_scan_bounds(domain, solver_atoms[BOUNDS], min_atom, max_atom, x_atom, y_atom,
+            ray->low, ray->high, i, length, &matched);
+        if (i == length) break;
+        // Let the original query handle sparse arrays or custom bounds.
+        if (!matched) return false;
+        JSValue body = JS_GetPropertyUint32(ctx, domain, i);
+        const bool ok = (solver_flag(ctx, body, MOB) && !solver_flag(ctx, body, ALIVE)) ||
+            trace_vertex_edges(ctx, ray, body);
+        JS_FreeValue(ctx, body);
+        if (!ok) return false;
+    }
+    return true;
+}
+
+static JSValue trace_vertices(JSContext *ctx, JSValueConst self, int argc, JSValueConst *args)
+{
+    (void)self;
+    uint32_t domains;
+    Point start, end;
+    if (argc < 4 || !JS_IsNumber(args[3]) || !ngon_quickjs_array_length(args[2], &domains) ||
+        !ngon_quickjs_read_point(args[0], x_atom, y_atom, &start.x, &start.y) ||
+        !ngon_quickjs_read_point(args[1], x_atom, y_atom, &end.x, &end.y) ||
+        !isfinite(start.x) || !isfinite(start.y) || !isfinite(end.x) || !isfinite(end.y)) return JS_UNDEFINED;
+    VertexRay ray = {.start = start, .direction = {end.x - start.x, end.y - start.y},
+        .low = {fmin(start.x, end.x), fmin(start.y, end.y)}, .high = {fmax(start.x, end.x), fmax(start.y, end.y)},
+        .minimum_distance = number(ctx, args[3]), .distance = INFINITY, .body = JS_NULL, .first = JS_NULL, .second = JS_NULL};
+    bool complete = true;
+    for (uint32_t i = 0; i < domains; ++i) {
+        JSValue domain = JS_GetPropertyUint32(ctx, args[2], i);
+        complete = trace_vertex_domain(ctx, &ray, domain);
+        JS_FreeValue(ctx, domain);
+        if (!complete) break;
+    }
+    JSValue result = complete ? JS_NewObject(ctx) : JS_UNDEFINED;
+    if (JS_IsObject(result)) {
+        const bool hit = ray.distance < INFINITY;
+        JS_DefinePropertyValue(ctx, result, x_atom, hit ? JS_NewFloat64(ctx, ray.hit.x) : JS_NULL, JS_PROP_C_W_E);
+        JS_DefinePropertyValue(ctx, result, y_atom, hit ? JS_NewFloat64(ctx, ray.hit.y) : JS_NULL, JS_PROP_C_W_E);
+        JS_DefinePropertyValue(ctx, result, solver_atoms[RAY_DISTANCE], JS_NewFloat64(ctx, ray.distance), JS_PROP_C_W_E);
+        JS_DefinePropertyValue(ctx, result, solver_atoms[RAY_BODY], ray.body, JS_PROP_C_W_E);
+        JS_DefinePropertyValue(ctx, result, solver_atoms[RAY_V1], ray.first, JS_PROP_C_W_E);
+        JS_DefinePropertyValue(ctx, result, solver_atoms[RAY_V2], ray.second, JS_PROP_C_W_E);
+    } else {
+        JS_FreeValue(ctx, ray.body);
+        JS_FreeValue(ctx, ray.first);
+        JS_FreeValue(ctx, ray.second);
     }
     return result;
 }
@@ -2152,6 +2313,7 @@ void physics_install(JSContext *ctx, JSValueConst global)
     JS_SetPropertyStr(ctx, global, "__steerMob", JS_NewCFunction(ctx, steer_mob, "__steerMob", 6));
     JS_SetPropertyStr(ctx, global, "__anyMatterRay", JS_NewCFunction(ctx, ray_any, "__anyMatterRay", 4));
     JS_SetPropertyStr(ctx, global, "__queryMatterRegion", JS_NewCFunction(ctx, query_region, "__queryMatterRegion", 3));
+    JS_SetPropertyStr(ctx, global, "__traceMatterVertices", JS_NewCFunction(ctx, trace_vertices, "__traceMatterVertices", 4));
 }
 
 void physics_destroy(JSContext *ctx)
