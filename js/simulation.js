@@ -309,10 +309,8 @@ const simulation = {
             if (rendering) {
                 ctx.beginPath();
                 ctx.fillStyle = circle.color;
-                if (!ctx.simplifyEffects || !circle.isExplosionAlert) {
-                    ctx.arc(circle.x, circle.y, circle.radius, 0, 2 * Math.PI);
-                    ctx.fill();
-                }
+                ctx.arc(circle.x, circle.y, circle.radius, 0, 2 * Math.PI);
+                ctx.fill();
             }
             const keep = circle.time || m.isTimeDilated;
             if (circle.time) --circle.time;

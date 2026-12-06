@@ -180,8 +180,6 @@ function setting(label, option, callback) {
 function settingsMenu() {
     const seed = document.getElementById("seed");
     return menuPage("settings", "Settings", [
-        menuItem(`Graphics: ${graphicsMode}`, cycleGraphicsMode,
-            "A cycles Balanced, Sharp, and Speed. Sharp draws at 400×240. Speed lowers the resolution further during combat."),
         setting("Hide gameplay overlays", "isHideHUD", build.hideHUD),
         setting("Damage numbers", "showDmgNumbers", build.showDmgNumbers),
         setting("Line of sight", "isLineOfSight", build.lineOfSight),

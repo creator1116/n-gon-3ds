@@ -337,6 +337,12 @@ class CanvasContext {
         this.paint(0, path instanceof Path2D ? path : this.path, typeof path === "string" ? path : rule);
     }
     stroke(path = this.path) { this.paint(1, path); }
+    fillStroke() { this.paint(14, this.path); }
+    strokePadding() {
+        const { a, b, c, d } = this.matrix;
+        return this.lineWidth * (Math.abs(a) + Math.abs(b) + Math.abs(c) + Math.abs(d)) *
+            (this.lineJoin === "miter" ? Math.max(1, this.miterLimit) : 1) + 1;
+    }
     clip(path, rule) {
         if (!this.rendering) return;
         const saved = this.stack[this.stackDepth - 1];
@@ -346,14 +352,11 @@ class CanvasContext {
         }
         this.paint(5, path instanceof Path2D ? path : this.path, typeof path === "string" ? path : rule);
     }
-    paint(operation, path, rule = "nonzero", style = operation === 1 ? this.strokeStyle : this.fillStyle) {
+    paint(operation, path, rule = "nonzero") {
         if (!this.rendering || !path?.length) return;
+        const stroke = operation === 1 || operation === 14;
         if (operation !== 5) {
-            const { a, b, c, d } = this.matrix;
-            const padding = operation === 1
-                ? this.lineWidth * (Math.abs(a) + Math.abs(b) + Math.abs(c) + Math.abs(d)) *
-                    (this.lineJoin === "miter" ? Math.max(1, this.miterLimit) : 1) + 1
-                : 1;
+            const padding = stroke ? Math.max(1, this.strokePadding()) : 1;
             if (!this.isVisible(path.left, path.top, path.right, path.bottom, padding)) return;
         }
         const operator = this.globalCompositeOperation === "destination-out" ? 2 : 0;
@@ -361,13 +364,14 @@ class CanvasContext {
         const packed = path.retained ?? path.commands;
         const matrix = this.matrix.nativeValues();
         if (operation === 5) { __drawing(5, packed, matrix, 0, 1, winding, path.length); return; }
-        const fill = nativePaint(style);
-        if (operation === 1) {
+        if (stroke) {
             const join = this.lineJoin === "round" ? 1 : this.lineJoin === "bevel" ? 2 : 0;
             const cap = this.lineCap === "round" ? 1 : this.lineCap === "square" ? 2 : 0;
-            __drawing(1, packed, matrix, fill, this.globalAlpha, operator | (join << 2) | (cap << 4),
-                this.lineWidth, this.miterLimit, this.dashes, this.lineDashOffset, path.length);
-        } else __drawing(operation, packed, matrix, fill, this.globalAlpha, operator | winding, path.length);
+            const fill = operation === 14 ? nativePaint(this.fillStyle) : undefined;
+            __drawing(operation, packed, matrix, nativePaint(this.strokeStyle), this.globalAlpha,
+                operator | (join << 2) | (cap << 4), this.lineWidth, this.miterLimit,
+                this.dashes, this.lineDashOffset, path.length, fill);
+        } else __drawing(operation, packed, matrix, nativePaint(this.fillStyle), this.globalAlpha, operator | winding, path.length);
     }
     fillRect(x, y, width, height) {
         if (this.rendering) this.paintRect(x, y, width, height, this.fillStyle);

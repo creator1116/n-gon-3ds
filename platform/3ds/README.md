@@ -1,6 +1,6 @@
 # n-gon on New Nintendo 3DS XL
 
-This experimental homebrew port runs the existing n-gon JavaScript and Matter.js in QuickJS. The top screen is 400 × 240. Settings offers three graphics modes. Balanced starts at native resolution and can reduce it to 320 × 192 or 240 × 144 under load. Sharp keeps the native resolution. Speed starts at 320 × 192 and can reduce it to 160 × 96. The bottom screen shows the HUD and menus at its native resolution. The game scripts and runtime are packaged into the `.3dsx` so it can run offline.
+This experimental homebrew port runs the existing n-gon JavaScript and Matter.js in QuickJS. The top screen always renders at its native 400 × 240 resolution, with the original gameplay outlines, lighting, and explosion circles enabled. The bottom screen shows the HUD and menus at its native resolution. The game scripts and runtime are packaged into the `.3dsx` so it can run offline.
 
 Copy `n-gon.3dsx` to `/3ds/n-gon/n-gon.3dsx` on the SD card and open it from the Homebrew Launcher. The port stores saves in `/3ds/n-gon/save.json`.
 

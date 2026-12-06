@@ -1235,11 +1235,7 @@ static JSValue steer_mob(JSContext *ctx, JSValueConst self, int argc, JSValueCon
     if (argc < 6) return JS_FALSE;
     const Point offset = {number(ctx, args[1]), number(ctx, args[2])};
     const bool repel = JS_ToBool(ctx, args[5]) > 0;
-    const double distance_squared = dot(offset, offset);
-    const bool ordinary = distance_squared >= 0x1p-100 && distance_squared <= 0x1p100;
-    double magnitude = 0;
-    if (ordinary && (repel || fabs(distance_squared - 1) >= 0x1p-45)) magnitude = sqrt(distance_squared);
-    else if (!repel) magnitude = hypot(offset.x, offset.y);
+    const double magnitude = repel ? 0 : hypot(offset.x, offset.y);
     if (!repel && magnitude <= 1) return JS_TRUE;
 
     double acceleration, mass, gravity;
@@ -1251,17 +1247,10 @@ static JSValue steer_mob(JSContext *ctx, JSValueConst self, int argc, JSValueCon
     const Point previous = read_point(ctx, force);
     Point next;
     if (repel) {
-        Point direction;
-        if (ordinary) {
-            const double inverse = 1 / magnitude;
-            direction = (Point){offset.x * inverse, offset.y * inverse};
-        } else {
-            // Retain atan2's direction for a zero vector and extreme inputs.
-            const double angle = atan2(offset.y, offset.x);
-            direction = (Point){cos(angle), sin(angle)};
-        }
+        // Match the original forces, including rounding at shallow angles.
+        const double angle = atan2(offset.y, offset.x);
         const double strength = 2 * (acceleration * mass);
-        next = (Point){previous.x - strength * direction.x, previous.y - strength * direction.y};
+        next = (Point){previous.x - strength * cos(angle), previous.y - strength * sin(angle)};
     } else {
         const double strength = number(ctx, args[3]) * acceleration * mass / magnitude;
         const double counter_gravity = gravity != 0 && !isnan(gravity) ? number(ctx, args[4]) * mass * gravity : 0;

@@ -856,7 +856,6 @@ const b = {
                 y: where.y,
                 radius: alertRange,
                 color: "rgba(100,20,0,0.03)",
-                isExplosionAlert: true,
                 time: simulation.drawTime
             });
 

@@ -52,6 +52,32 @@ sandbox.html = readFileSync(new URL("index.html", root), "utf8");
 evaluate("bootGame(html)");
 assert.equal(evaluate("localSettings.isAllowed"), true);
 evaluate("document.getElementById('seed').value = '1942'");
+const outlinesBefore = operations.get(14) || 0;
+evaluate(`(() => {
+    const savedBlocks = body;
+    const savedMobs = mob;
+    const savedHideHUD = localSettings.isHideHUD;
+    const shape = {
+        vertices: [{ x: 30, y: 30 }, { x: 60, y: 30 }, { x: 45, y: 60 }],
+        bounds: { min: { x: 30, y: 30 }, max: { x: 60, y: 60 } },
+        fill: "#cecece", stroke: "#000"
+    };
+    ctx.save();
+    try {
+        body = [shape];
+        mob = [shape];
+        localSettings.isHideHUD = false;
+        drawVisibleBlocks();
+        drawVisibleMobs();
+    } finally {
+        body = savedBlocks;
+        mob = savedMobs;
+        localSettings.isHideHUD = savedHideHUD;
+        ctx.restore();
+        ctx.beginPath();
+    }
+})()`);
+assert.equal((operations.get(14) || 0) - outlinesBefore, 2, "Visible blocks and mobs both keep their outlines");
 assert.equal(evaluate(`(() => {
     const originalMobs = mob;
     const originalRay = Matter.Query.rayAny;

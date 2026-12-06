@@ -27,25 +27,10 @@ let timingStart;
 let timingSteps = 0;
 let timingFrames = 0;
 let timingLabel = "60 TPS / 30 FPS target";
-const rasterIncreaseThreshold = [14.5, 17.5, 21.5, 27];
-const rasterDecreaseThreshold = [0, 11.5, 12, 16, 21];
-const graphicsProfiles = {
-    Balanced: [0, 1, 1, 2, 2],
-    Sharp: [0, 0, 0, 0, 0],
-    Speed: [1, 2, 3, 4, 4],
-};
-const graphicsModes = Object.keys(graphicsProfiles);
-let graphicsMode = graphicsModes[0];
-let rasterTier = 0;
-let requestedRaster = 0;
-let averageFrameWork = 0;
-let rasterChangeSince;
 
 function bootGame(html) {
     loadDocument(html);
     for (const script of document.querySelectorAll("script[src]")) __loadScript(script.src);
-    const savedGraphics = localStorage.getItem("3ds-graphics-mode");
-    if (graphicsModes.includes(savedGraphics)) graphicsMode = savedGraphics;
     installNativePhysics();
     if (typeof __applyMatterGravity === "function") {
         simulation.gravity = () => __applyMatterGravity(m.isTimeDilated ? null : powerUp, m.isTimeDilated ? null : body,
@@ -75,15 +60,10 @@ function bootGame(html) {
     menuStarted = true;
 }
 
-function cycleGraphicsMode() {
-    graphicsMode = graphicsModes[(graphicsModes.indexOf(graphicsMode) + 1) % graphicsModes.length];
-    localStorage.setItem("3ds-graphics-mode", graphicsMode);
-}
-
 function addPolygon(path, vertices) {
     path.moveTo(vertices[0].x, vertices[0].y);
     for (let i = 1; i < vertices.length; ++i) path.lineTo(vertices[i].x, vertices[i].y);
-    path.closePath();
+    path.lineTo(vertices[0].x, vertices[0].y);
 }
 
 function drawVisibleTerrain() {
@@ -113,53 +93,56 @@ function drawVisibleTerrain() {
 }
 
 function drawVisibleBlocks() {
-    if (!ctx.rendering) return;
     ctx.beginPath();
-    if (body.length && !ctx.packBodyPolygons(body, ctx.worldViewport(2))) {
-        for (const block of body) {
-            const { min, max } = block.bounds;
-            if (ctx.isVisible(min.x, min.y, max.x, max.y, 2)) addPolygon(ctx, block.vertices);
-        }
+    const outline = !localSettings.isHideHUD;
+    if (outline) {
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = color.blockS;
     }
     ctx.fillStyle = color.block;
-    ctx.fill();
-}
-
-function drawVisibleMobs() {
     if (!ctx.rendering) return;
-    ctx.lineWidth = 2;
-    const batchOpaque = rasterTier > 0 && ctx.globalAlpha === 1 && ctx.globalCompositeOperation === "source-over";
-    let pendingFill;
-    for (let i = mob.length - 1; i >= 0; --i) {
-        const enemy = mob[i];
-        const { min, max } = enemy.bounds;
-        if (!ctx.isVisible(min.x, min.y, max.x, max.y, 3)) continue;
-        // Combine adjacent opaque, unoutlined shapes of the same color. The
-        // order of different colors and every state-bearing outline is kept.
-        const fill = batchOpaque && (enemy.stroke === "transparent" || (enemy.stroke === "#000" && !enemy.isBoss))
-            ? nativePaint(enemy.fill) : undefined;
-        const canBatch = typeof fill === "number" && (fill & 255) === 255;
-        if (pendingFill !== undefined && (!canBatch || fill !== pendingFill)) {
-            ctx.fill();
-            pendingFill = undefined;
-        }
-        if (canBatch) {
-            if (pendingFill === undefined) ctx.beginPath();
-            addPolygon(ctx, enemy.vertices);
-            ctx.fillStyle = enemy.fill;
-            pendingFill = fill;
-            continue;
-        }
-        ctx.beginPath();
-        addPolygon(ctx, enemy.vertices);
-        ctx.fillStyle = enemy.fill;
-        ctx.fill();
-        if (enemy.stroke !== "transparent") {
-            ctx.strokeStyle = enemy.stroke;
-            ctx.stroke();
+    const padding = outline ? Math.max(1, ctx.strokePadding()) : 1;
+    if (body.length && !ctx.packBodyPolygons(body, ctx.worldViewport(padding))) {
+        for (const block of body) {
+            const { min, max } = block.bounds;
+            if (ctx.isVisible(min.x, min.y, max.x, max.y, padding)) addPolygon(ctx, block.vertices);
         }
     }
-    if (pendingFill !== undefined) ctx.fill();
+    if (outline) ctx.fillStroke();
+    else ctx.fill();
+}
+
+const singleMob = [null];
+
+function drawVisibleMobs() {
+    ctx.lineWidth = 2;
+    if (!ctx.rendering) {
+        if (mob.length) {
+            ctx.beginPath();
+            ctx.fillStyle = mob[0].fill;
+            for (const enemy of mob) {
+                if (enemy.stroke === "transparent") continue;
+                ctx.strokeStyle = enemy.stroke;
+                break;
+            }
+        }
+        return;
+    }
+    const strokePadding = Math.max(1, ctx.strokePadding());
+    for (let i = mob.length - 1; i >= 0; --i) {
+        const enemy = mob[i];
+        ctx.beginPath();
+        ctx.fillStyle = enemy.fill;
+        const outline = enemy.stroke !== "transparent";
+        if (outline) ctx.strokeStyle = enemy.stroke;
+        const { min, max } = enemy.bounds;
+        if (!ctx.isVisible(min.x, min.y, max.x, max.y, outline ? strokePadding : 1)) continue;
+        singleMob[0] = enemy;
+        if (!ctx.packBodyPolygons(singleMob)) addPolygon(ctx, enemy.vertices);
+        singleMob[0] = null;
+        if (outline) ctx.fillStroke();
+        else ctx.fill();
+    }
 }
 
 function updateInput(held, pressed, moveX, moveY, stickX, stickY, touchY) {
@@ -261,33 +244,6 @@ function runSimulation(now) {
     ctx.rendering = true;
 }
 
-function updateRasterBudget(started, running) {
-    if (!running) {
-        averageFrameWork = 0;
-        rasterChangeSince = undefined;
-        if (rasterTier > 0) {
-            rasterTier = 0;
-            ctx.simplifyEffects = false;
-        }
-        return;
-    }
-    const work = __clock() - started;
-    averageFrameWork += (Math.min(work, 50) - averageFrameWork) / 8;
-    const increase = rasterTier < rasterIncreaseThreshold.length && averageFrameWork > rasterIncreaseThreshold[rasterTier];
-    const decrease = rasterTier > 0 && averageFrameWork < rasterDecreaseThreshold[rasterTier];
-    if (!increase && !decrease) {
-        rasterChangeSince = undefined;
-        return;
-    }
-    rasterChangeSince ??= started;
-    const delay = decrease ? 1800 : rasterTier === 0 ? 150 : 300;
-    if (started - rasterChangeSince >= delay) {
-        rasterTier += increase ? 1 : -1;
-        rasterChangeSince = undefined;
-        ctx.simplifyEffects = rasterTier >= 3;
-    }
-}
-
 function gameFrame(held, pressed, moveX, moveY, stickX, stickY, touchY = -1, presented = false) {
     const started = __clock();
     const wasTitle = simulation.onTitlePage;
@@ -329,11 +285,5 @@ function gameFrame(held, pressed, moveX, moveY, stickX, stickY, touchY = -1, pre
     if (performance.now() >= nextSave) {
         flushSave(true);
         nextSave = performance.now() + 2000;
-    }
-    updateRasterBudget(started, mode === "run");
-    const nextRaster = mode === "run" ? graphicsProfiles[graphicsMode][rasterTier] : 0;
-    if (nextRaster !== requestedRaster) {
-        requestedRaster = nextRaster;
-        __drawing(14, requestedRaster);
     }
 }
